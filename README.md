@@ -34,6 +34,10 @@ The queue lives in `./.queuey/questions/`, one JSON file per question. Add `.que
 | r | reload now (the list also refreshes every second) |
 | q | quit |
 
+## Skill for Claude Code
+
+`.claude/skills/queuey/SKILL.md` teaches an agent when and how to use the queue. It loads for sessions started in this repository; for other projects copy the folder to `~/.claude/skills/queuey/`.
+
 ## Agent commands
 
 ```
