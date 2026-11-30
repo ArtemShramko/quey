@@ -1,0 +1,322 @@
+//! Rendering. Reads `App`, writes only the two `ListState`s.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Wrap};
+
+use super::app::{App, Filter, Focus, Mode};
+use crate::model::{Answer, Question};
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let [main, footer] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(main);
+    draw_questions(frame, app, left);
+    draw_detail(frame, app, right);
+    draw_footer(frame, app, footer);
+    if let Mode::FreeText { buffer } = &app.mode {
+        let id = app.current_id().unwrap_or_default();
+        draw_input(frame, &id, buffer);
+    }
+}
+
+fn draw_questions(frame: &mut Frame, app: &mut App, area: Rect) {
+    let items: Vec<ListItem> = app
+        .items
+        .iter()
+        .map(|item| match item {
+            Ok(q) => {
+                let mark = if q.is_answered() {
+                    "[x]".green()
+                } else {
+                    "[ ]".yellow()
+                };
+                let first_line = q.question.lines().next().unwrap_or("").to_string();
+                ListItem::new(Line::from(vec![
+                    mark,
+                    Span::raw(" "),
+                    q.id.clone().bold(),
+                    Span::raw("  "),
+                    Span::raw(first_line),
+                ]))
+            }
+            Err(e) => {
+                let name = e
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ListItem::new(Line::from(vec![
+                    "[!]".red(),
+                    Span::raw(" "),
+                    name.red(),
+                    Span::raw("  "),
+                    e.message.clone().dim(),
+                ]))
+            }
+        })
+        .collect();
+    let title = format!(" Questions: {} ({}) ", app.filter.label(), app.items.len());
+    let highlight = if app.focus == Focus::Questions {
+        Style::new().reversed()
+    } else {
+        Style::new().bold()
+    };
+    let list = List::new(items)
+        .block(Block::bordered().title(title))
+        .highlight_style(highlight)
+        .highlight_symbol("> ");
+    let selected = (!app.items.is_empty()).then_some(app.selected);
+    app.questions_state.select(selected);
+    frame.render_stateful_widget(list, area, &mut app.questions_state);
+}
+
+fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
+    let Some(item) = app.current().cloned() else {
+        let text = match app.filter {
+            Filter::Posed => {
+                "No open questions.\n\nAgents post with `queuey ask`; new ones appear here within a second. Press f to see answered questions."
+            }
+            _ => "No questions match this filter. Press f to change it.",
+        };
+        frame.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(" Question ")),
+            area,
+        );
+        return;
+    };
+    let question = match item {
+        Ok(q) => q,
+        Err(e) => {
+            let text = format!(
+                "This file is not a readable question.\n\n{}\n\n{}\n\nFix or delete it; the queue keeps working around it.",
+                e.path.display(),
+                e.message
+            );
+            frame.render_widget(
+                Paragraph::new(text)
+                    .wrap(Wrap { trim: false })
+                    .red()
+                    .block(Block::bordered().title(" Unreadable file ")),
+                area,
+            );
+            return;
+        }
+    };
+
+    let title = format!(
+        " {}  {}  {} ",
+        question.id,
+        question.status.as_str(),
+        question.created_at
+    );
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let question_lines = wrap_words(&question.question, inner.width as usize);
+    let question_height = (question_lines.len() as u16).min(inner.height / 2).max(1);
+    let context_height = if app.show_context {
+        let lines = wrap_words(&question.context, inner.width.saturating_sub(2) as usize);
+        (lines.len() as u16 + 2).min(inner.height / 2)
+    } else {
+        0
+    };
+    let answer_height = if question.is_answered() { 2 } else { 0 };
+    let [question_area, context_area, answer_area, options_area] = Layout::vertical([
+        Constraint::Length(question_height),
+        Constraint::Length(context_height),
+        Constraint::Length(answer_height),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
+
+    frame.render_widget(
+        Paragraph::new(question.question.as_str())
+            .bold()
+            .wrap(Wrap { trim: false }),
+        question_area,
+    );
+    if app.show_context {
+        frame.render_widget(
+            Paragraph::new(question.context.as_str())
+                .wrap(Wrap { trim: false })
+                .dim()
+                .block(Block::bordered().title(" context (agent notes, c hides) ")),
+            context_area,
+        );
+    }
+    if let Some(answer) = &question.answer {
+        let when = question.answered_at.clone().unwrap_or_default();
+        let text = match answer {
+            Answer::Choice { index, label } => {
+                format!("Answered {when}: option {} ({label})", index + 1)
+            }
+            Answer::FreeText { text } => format!("Answered {when}: free text \"{text}\""),
+        };
+        frame.render_widget(
+            Paragraph::new(text).green().wrap(Wrap { trim: false }),
+            answer_area,
+        );
+    }
+    draw_options(frame, app, &question, options_area);
+}
+
+fn draw_options(frame: &mut Frame, app: &mut App, question: &Question, area: Rect) {
+    let text_width = area.width.saturating_sub(9) as usize;
+    let mut items: Vec<ListItem> = question
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, option)| {
+            let mut lines = vec![Line::from(vec![
+                format!("{}. ", i + 1).bold(),
+                option.label.clone().bold(),
+            ])];
+            for pro in &option.pros {
+                push_bullet(&mut lines, "+", pro, text_width, |s| s.green());
+            }
+            for con in &option.cons {
+                push_bullet(&mut lines, "-", con, text_width, |s| s.red());
+            }
+            lines.push(Line::raw(""));
+            ListItem::new(Text::from(lines))
+        })
+        .collect();
+    items.push(ListItem::new(Text::from(vec![
+        Line::from(vec![
+            format!("{}. ", question.options.len() + 1).bold(),
+            "Free text".bold(),
+        ]),
+        Line::from(vec![Span::raw("   "), "type your own answer".dim()]),
+    ])));
+
+    let title = if question.is_answered() {
+        " Options offered "
+    } else if app.focus == Focus::Options {
+        " Options: Enter answers, Esc goes back "
+    } else {
+        " Options: Tab or Enter to choose "
+    };
+    let mut list = List::new(items).block(Block::bordered().title(title));
+    if question.is_answered() {
+        app.options_state.select(None);
+    } else {
+        let highlight = if app.focus == Focus::Options {
+            Style::new().reversed()
+        } else {
+            Style::new().bold()
+        };
+        list = list.highlight_style(highlight).highlight_symbol("> ");
+        app.options_state.select(Some(app.option_selected));
+    }
+    frame.render_stateful_widget(list, area, &mut app.options_state);
+}
+
+fn push_bullet<'a>(
+    lines: &mut Vec<Line<'a>>,
+    marker: &'a str,
+    text: &str,
+    width: usize,
+    style: impl Fn(String) -> Span<'a>,
+) {
+    for (i, piece) in wrap_words(text, width).into_iter().enumerate() {
+        let lead = if i == 0 {
+            format!("   {marker} ")
+        } else {
+            "     ".to_string()
+        };
+        lines.push(Line::from(vec![Span::raw(lead), style(piece)]));
+    }
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let keys = match (&app.mode, app.focus) {
+        (Mode::FreeText { .. }, _) => "type your answer   Enter save   Esc cancel",
+        (Mode::Browse, Focus::Questions) => {
+            "j/k move   Enter open   Tab options   f filter   c context   r reload   q quit"
+        }
+        (Mode::Browse, Focus::Options) => {
+            "j/k move   Enter answer   Esc back   Tab questions   c context   q quit"
+        }
+    };
+    let status = app.status_line.clone().unwrap_or_default();
+    let status_width = (status.chars().count() as u16).saturating_add(1);
+    let [left, right] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(status_width)]).areas(area);
+    frame.render_widget(Paragraph::new(keys).dim(), left);
+    frame.render_widget(Paragraph::new(status).yellow(), right);
+}
+
+fn draw_input(frame: &mut Frame, id: &str, buffer: &str) {
+    let area = frame.area();
+    let width = (area.width * 7 / 10).clamp(area.width.min(24), area.width);
+    let height = 3.min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .title(format!(" Free text answer for {id} "))
+        .title_bottom(" Enter saves   Esc cancels ");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let visible_width = inner.width.saturating_sub(1) as usize;
+    let chars: Vec<char> = buffer.chars().collect();
+    let start = chars.len().saturating_sub(visible_width);
+    let visible: String = chars[start..].iter().collect();
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::raw(visible), "▏".yellow()])),
+        inner,
+    );
+}
+
+/// Word-wraps to `width` columns; words longer than the width overflow.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let mut current = String::new();
+        for word in raw.split_whitespace() {
+            let needed = current.chars().count() + 1 + word.chars().count();
+            if !current.is_empty() && needed > width {
+                lines.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_words;
+
+    #[test]
+    fn wraps_on_words_and_keeps_blank_lines() {
+        assert_eq!(
+            wrap_words("one two three four", 9),
+            vec!["one two", "three", "four"]
+        );
+        assert_eq!(wrap_words("a\n\nb", 20), vec!["a", "", "b"]);
+        assert_eq!(wrap_words("", 20), vec![""]);
+    }
+}

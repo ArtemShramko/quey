@@ -1,0 +1,381 @@
+//! TUI state and the transitions keys trigger. No rendering here.
+
+use ratatui::widgets::ListState;
+
+use crate::model::{Answer, Question};
+use crate::store::{Loaded, Store};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    Posed,
+    Answered,
+    All,
+}
+
+impl Filter {
+    pub fn next(self) -> Self {
+        match self {
+            Filter::Posed => Filter::Answered,
+            Filter::Answered => Filter::All,
+            Filter::All => Filter::Posed,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::Posed => "posed",
+            Filter::Answered => "answered",
+            Filter::All => "all",
+        }
+    }
+
+    fn accepts(self, question: &Question) -> bool {
+        match self {
+            Filter::Posed => !question.is_answered(),
+            Filter::Answered => question.is_answered(),
+            Filter::All => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Questions,
+    Options,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Browse,
+    FreeText { buffer: String },
+}
+
+pub struct App {
+    store: Store,
+    /// Questions matching the filter, oldest first, plus unreadable files.
+    pub items: Vec<Loaded>,
+    /// Index into `items`.
+    pub selected: usize,
+    /// Index into the current question's options; `options.len()` is the free-text entry.
+    pub option_selected: usize,
+    pub focus: Focus,
+    pub mode: Mode,
+    pub filter: Filter,
+    pub show_context: bool,
+    pub status_line: Option<String>,
+    pub should_quit: bool,
+    pub questions_state: ListState,
+    pub options_state: ListState,
+}
+
+impl App {
+    pub fn new(store: Store) -> App {
+        let mut app = App {
+            store,
+            items: Vec::new(),
+            selected: 0,
+            option_selected: 0,
+            focus: Focus::Questions,
+            mode: Mode::Browse,
+            filter: Filter::Posed,
+            show_context: false,
+            status_line: None,
+            should_quit: false,
+            questions_state: ListState::default(),
+            options_state: ListState::default(),
+        };
+        app.reload();
+        app
+    }
+
+    /// Rescans the queue, keeping the selection on the same question id.
+    pub fn reload(&mut self) {
+        let current_id = self.current_id();
+        let filter = self.filter;
+        match self.store.list() {
+            Ok(all) => {
+                self.items = all
+                    .into_iter()
+                    .filter(|item| item.as_ref().map_or(true, |q| filter.accepts(q)))
+                    .collect();
+            }
+            Err(e) => {
+                self.status_line = Some(format!("cannot read queue: {e}"));
+                return;
+            }
+        }
+        if let Some(id) = current_id
+            && let Some(pos) = self
+                .items
+                .iter()
+                .position(|item| item.as_ref().is_ok_and(|q| q.id == id))
+        {
+            self.selected = pos;
+        }
+        self.clamp();
+        if !self.current_is_open() {
+            self.focus = Focus::Questions;
+        }
+    }
+
+    fn clamp(&mut self) {
+        if self.items.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.items.len() {
+            self.selected = self.items.len() - 1;
+        }
+        let max = self.current_question().map_or(0, |q| q.options.len());
+        if self.option_selected > max {
+            self.option_selected = max;
+        }
+    }
+
+    pub fn current(&self) -> Option<&Loaded> {
+        self.items.get(self.selected)
+    }
+
+    pub fn current_question(&self) -> Option<&Question> {
+        self.current().and_then(|item| item.as_ref().ok())
+    }
+
+    pub fn current_id(&self) -> Option<String> {
+        self.current_question().map(|q| q.id.clone())
+    }
+
+    fn current_is_open(&self) -> bool {
+        self.current_question().is_some_and(|q| !q.is_answered())
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        match self.focus {
+            Focus::Questions => {
+                if self.items.is_empty() {
+                    return;
+                }
+                self.selected = step(self.selected, delta, self.items.len() - 1);
+                self.option_selected = 0;
+            }
+            Focus::Options => {
+                let max = self.current_question().map_or(0, |q| q.options.len());
+                self.option_selected = step(self.option_selected, delta, max);
+            }
+        }
+    }
+
+    pub fn toggle_focus(&mut self) {
+        self.focus = match self.focus {
+            Focus::Questions if self.current_is_open() => Focus::Options,
+            _ => Focus::Questions,
+        };
+    }
+
+    pub fn cycle_filter(&mut self) {
+        self.filter = self.filter.next();
+        self.selected = 0;
+        self.option_selected = 0;
+        self.focus = Focus::Questions;
+        self.reload();
+    }
+
+    pub fn toggle_context(&mut self) {
+        self.show_context = !self.show_context;
+    }
+
+    /// Enter in browse mode: open the options, save an option, or start free text.
+    pub fn activate(&mut self) {
+        match self.focus {
+            Focus::Questions => {
+                if self.current_is_open() {
+                    self.focus = Focus::Options;
+                }
+            }
+            Focus::Options => {
+                let Some(question) = self.current_question() else {
+                    return;
+                };
+                if question.is_answered() {
+                    return;
+                }
+                if let Some(option) = question.options.get(self.option_selected) {
+                    let answer = Answer::Choice {
+                        index: self.option_selected,
+                        label: option.label.clone(),
+                    };
+                    self.submit(answer);
+                } else {
+                    self.mode = Mode::FreeText {
+                        buffer: String::new(),
+                    };
+                }
+            }
+        }
+    }
+
+    fn submit(&mut self, answer: Answer) {
+        let Some(id) = self.current_id() else {
+            return;
+        };
+        match self.store.answer(&id, answer) {
+            Ok(_) => {
+                self.status_line = Some(format!("{id} answered"));
+                self.focus = Focus::Questions;
+                self.option_selected = 0;
+            }
+            Err(e) => self.status_line = Some(format!("could not save {id}: {e}")),
+        }
+        self.reload();
+    }
+
+    pub fn submit_free_text(&mut self) {
+        let Mode::FreeText { buffer } = &self.mode else {
+            return;
+        };
+        let text = buffer.trim().to_string();
+        if text.is_empty() {
+            self.status_line = Some("a free text answer must not be blank".to_string());
+            return;
+        }
+        self.mode = Mode::Browse;
+        self.submit(Answer::FreeText { text });
+    }
+
+    pub fn cancel_free_text(&mut self) {
+        self.mode = Mode::Browse;
+    }
+
+    pub fn input_char(&mut self, c: char) {
+        if let Mode::FreeText { buffer } = &mut self.mode {
+            buffer.push(c);
+        }
+    }
+
+    pub fn input_backspace(&mut self) {
+        if let Mode::FreeText { buffer } = &mut self.mode {
+            buffer.pop();
+        }
+    }
+}
+
+fn step(current: usize, delta: i32, max: usize) -> usize {
+    if delta < 0 {
+        current.saturating_sub(delta.unsigned_abs() as usize)
+    } else {
+        (current + delta as usize).min(max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ChoiceOption, NewQuestion};
+
+    fn store_with(n: usize) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        for i in 0..n {
+            store
+                .create(NewQuestion {
+                    context: "ctx".into(),
+                    question: format!("Question {i}?"),
+                    options: vec![
+                        ChoiceOption {
+                            label: "A".into(),
+                            pros: vec!["p".into()],
+                            cons: vec!["c".into()],
+                        },
+                        ChoiceOption {
+                            label: "B".into(),
+                            pros: vec!["p".into()],
+                            cons: vec!["c".into()],
+                        },
+                    ],
+                })
+                .unwrap();
+        }
+        (dir, store)
+    }
+
+    #[test]
+    fn answering_by_option_removes_it_from_the_posed_list() {
+        let (dir, store) = store_with(2);
+        let mut app = App::new(store);
+        assert_eq!(app.items.len(), 2);
+        app.activate(); // open options
+        assert_eq!(app.focus, Focus::Options);
+        app.move_selection(1); // option B
+        app.activate(); // save
+        assert_eq!(app.items.len(), 1);
+        assert_eq!(app.current_id().as_deref(), Some("q0002"));
+        assert_eq!(app.focus, Focus::Questions);
+        let saved = Store::open(dir.path()).get("q0001").unwrap();
+        assert_eq!(
+            saved.answer,
+            Some(Answer::Choice {
+                index: 1,
+                label: "B".into()
+            })
+        );
+    }
+
+    #[test]
+    fn free_text_entry_is_the_last_option_and_blank_is_refused() {
+        let (dir, store) = store_with(1);
+        let mut app = App::new(store);
+        app.activate();
+        app.move_selection(5); // clamps to the free-text entry
+        assert_eq!(app.option_selected, 2);
+        app.activate();
+        assert!(matches!(app.mode, Mode::FreeText { .. }));
+        app.submit_free_text();
+        assert!(matches!(app.mode, Mode::FreeText { .. }));
+        for c in "use C".chars() {
+            app.input_char(c);
+        }
+        app.input_backspace();
+        app.input_char('D');
+        app.submit_free_text();
+        assert_eq!(app.mode, Mode::Browse);
+        assert!(app.items.is_empty());
+        let saved = Store::open(dir.path()).get("q0001").unwrap();
+        assert_eq!(
+            saved.answer,
+            Some(Answer::FreeText {
+                text: "use D".into()
+            })
+        );
+    }
+
+    #[test]
+    fn filter_cycles_and_answered_questions_take_no_input() {
+        let (_dir, store) = store_with(1);
+        let mut app = App::new(store);
+        app.activate();
+        app.activate(); // answer with option A
+        assert!(app.items.is_empty());
+        app.cycle_filter();
+        assert_eq!(app.filter, Filter::Answered);
+        assert_eq!(app.items.len(), 1);
+        app.toggle_focus();
+        assert_eq!(app.focus, Focus::Questions);
+        app.activate();
+        assert_eq!(app.focus, Focus::Questions);
+        app.cycle_filter();
+        assert_eq!(app.filter, Filter::All);
+        app.cycle_filter();
+        assert_eq!(app.filter, Filter::Posed);
+    }
+
+    #[test]
+    fn reload_keeps_selection_by_id() {
+        let (dir, store) = store_with(3);
+        let mut app = App::new(store);
+        app.move_selection(2);
+        assert_eq!(app.current_id().as_deref(), Some("q0003"));
+        Store::open(dir.path())
+            .answer("q0001", Answer::FreeText { text: "x".into() })
+            .unwrap();
+        app.reload();
+        assert_eq!(app.items.len(), 2);
+        assert_eq!(app.current_id().as_deref(), Some("q0003"));
+    }
+}
