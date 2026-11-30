@@ -1,4 +1,4 @@
-//! One JSON file per question under `<root>/.queuey/questions/`.
+//! One JSON file per question under `<root>/.quey/questions/`.
 //!
 //! `ask` reserves an id with `create_new`, writes a temp file and renames it
 //! over the reservation. The TUI answers by rewriting the file the same way.
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{Answer, NewQuestion, Question, Status};
 
-pub const QUEUE_DIR: &str = ".queuey";
+pub const QUEUE_DIR: &str = ".quey";
 pub const QUESTIONS_DIR: &str = "questions";
 
 #[derive(Debug)]

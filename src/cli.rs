@@ -9,12 +9,12 @@ use clap::{Parser, Subcommand};
 use crate::model::{NewQuestion, Status};
 use crate::store::{Store, StoreError};
 
-/// The read-only guide printed by `queuey instructions`.
+/// The read-only guide printed by `quey instructions`.
 pub const AGENT_INSTRUCTIONS: &str = include_str!("../AGENTS.md");
 
 #[derive(Parser)]
 #[command(
-    name = "queuey",
+    name = "quey",
     version,
     about = "Q&A queue between agents and a human. Run without a subcommand to open the TUI."
 )]
@@ -110,7 +110,7 @@ fn list(status: Option<Status>) -> Result<(), Failure> {
         match item {
             Ok(q) if status.is_none_or(|s| s == q.status) => questions.push(q),
             Ok(_) => {}
-            Err(e) => eprintln!("queuey: skipping {}: {}", e.path.display(), e.message),
+            Err(e) => eprintln!("quey: skipping {}: {}", e.path.display(), e.message),
         }
     }
     println!("{}", serde_json::to_string_pretty(&questions)?);

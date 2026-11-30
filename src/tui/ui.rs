@@ -78,7 +78,7 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(item) = app.current().cloned() else {
         let text = match app.filter {
             Filter::Posed => {
-                "No open questions.\n\nAgents post with `queuey ask`; new ones appear here within a second. Press f to see answered questions."
+                "No open questions.\n\nAgents post with `quey ask`; new ones appear here within a second. Press f to see answered questions."
             }
             _ => "No questions match this filter. Press f to change it.",
         };

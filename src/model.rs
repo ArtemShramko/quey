@@ -42,7 +42,7 @@ pub enum Answer {
     },
 }
 
-/// What `queuey ask` accepts. Id, status, timestamps and answer are set by the tool.
+/// What `quey ask` accepts. Id, status, timestamps and answer are set by the tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewQuestion {
@@ -83,7 +83,7 @@ fn check_list(items: &[String], field: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A stored question, one per file at `./.queuey/questions/<id>.json`.
+/// A stored question, one per file at `./.quey/questions/<id>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub id: String,

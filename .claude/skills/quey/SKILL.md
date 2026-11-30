@@ -1,16 +1,16 @@
 ---
-name: queuey
-description: Hand a decision to the human without stopping work. Post the question to the project's queuey queue with context and options that carry pros and cons, carry on, and read the answer back later. Use whenever a choice is the user's to make and cannot be settled from the request, the code or sensible defaults.
+name: quey
+description: Hand a decision to the human without stopping work. Post the question to the project's quey queue with context and options that carry pros and cons, carry on, and read the answer back later. Use whenever a choice is the user's to make and cannot be settled from the request, the code or sensible defaults.
 ---
 
-# queuey
+# quey
 
-The human answers in a terminal UI (`queuey`) whenever they like. You never wait on them and never edit the queue files.
+The human answers in a terminal UI (`quey`) whenever they like. You never wait on them and never edit the queue files.
 
 ## Rules
 
 - One decision per question. Never bundle several choices into one.
-- Run every command from the project root. The queue is `./.queuey/questions/`.
+- Run every command from the project root. The queue is `./.quey/questions/`.
 - Every option needs `label`, `pros` and `cons`, each list with at least one item. Pros and cons are what the human decides on, so they must be specific to this choice.
 - `context` is for you and other agents: why you ask, what you ruled out, what each outcome changes. The human sees it only on request.
 - Free text is always available to the human. Do not add an "Other" option.
@@ -19,7 +19,7 @@ The human answers in a terminal UI (`queuey`) whenever they like. You never wait
 ## Ask
 
 ```sh
-queuey ask <<'JSON'
+quey ask <<'JSON'
 {
   "context": "Why this is asked, what was ruled out, what changes with each answer.",
   "question": "The single question, in the human's terms.",
@@ -35,15 +35,15 @@ Prints `{"id":"q0007","status":"posed"}`. Exit code 2 means the JSON was rejecte
 ## Read the answer
 
 ```sh
-queuey get q0007              # one question with its answer
-queuey list --status posed    # still open
-queuey list --status answered # everything answered
+quey get q0007              # one question with its answer
+quey list --status posed    # still open
+quey list --status answered # everything answered
 ```
 
 An answered question has `"status": "answered"` and `answer` is either `{"kind":"option","index":0,"label":"..."}` (`index` into your `options`) or `{"kind":"free_text","text":"..."}`. Answers do not change once given.
 
 ## Keep working
 
-Post, then do everything that does not depend on the answer. Check `queuey get` when you reach the point that needs it; never poll in a tight loop. A free-text answer that asks you something is answered with a new `queuey ask`, not in chat.
+Post, then do everything that does not depend on the answer. Check `quey get` when you reach the point that needs it; never poll in a tight loop. A free-text answer that asks you something is answered with a new `quey ask`, not in chat.
 
-Full reference: `queuey instructions`.
+Full reference: `quey instructions`.

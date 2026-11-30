@@ -1,8 +1,8 @@
-# queuey: instructions for agents
+# quey: instructions for agents
 
-queuey is a queue of decisions you hand to the human. You post a question, carry on with work that does not depend on it, and read the answer back later. The human answers in a terminal UI. You never edit the queue files yourself.
+quey is a queue of decisions you hand to the human. You post a question, carry on with work that does not depend on it, and read the answer back later. The human answers in a terminal UI. You never edit the queue files yourself.
 
-The queue is `./.queuey/questions/` in the current directory. Run every queuey command from the project root so you and the human see the same queue.
+The queue is `./.quey/questions/` in the current directory. Run every quey command from the project root so you and the human see the same queue.
 
 ## When to post
 
@@ -10,7 +10,7 @@ One decision per question. Post when the choice is the human's to make and you c
 
 ## Question format
 
-`queuey ask` reads this JSON from a file or from stdin:
+`quey ask` reads this JSON from a file or from stdin:
 
 ```json
 {
@@ -39,8 +39,8 @@ Rules:
 Post a question:
 
 ```
-queuey ask question.json
-echo '{"context":"...","question":"...","options":[]}' | queuey ask
+quey ask question.json
+echo '{"context":"...","question":"...","options":[]}' | quey ask
 ```
 
 Prints `{"id":"q0001","status":"posed"}`. Exit code 2 with a message on stderr if the JSON is invalid; nothing is stored.
@@ -48,9 +48,9 @@ Prints `{"id":"q0001","status":"posed"}`. Exit code 2 with a message on stderr i
 List questions:
 
 ```
-queuey list
-queuey list --status posed
-queuey list --status answered
+quey list
+quey list --status posed
+quey list --status answered
 ```
 
 Prints a JSON array of full questions, oldest first.
@@ -58,7 +58,7 @@ Prints a JSON array of full questions, oldest first.
 Read one question:
 
 ```
-queuey get q0001
+quey get q0001
 ```
 
 Prints the question. Exit code 1 if the id does not exist.
@@ -89,7 +89,7 @@ A stored question looks like this:
 }
 ```
 
-Run `queuey get <id>` when you reach the point where you need the answer. Do not poll in a tight loop. If you must wait, sleep at least 30 seconds between checks.
+Run `quey get <id>` when you reach the point where you need the answer. Do not poll in a tight loop. If you must wait, sleep at least 30 seconds between checks.
 
 ## Exit codes
 

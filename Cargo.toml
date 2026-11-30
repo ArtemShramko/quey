@@ -1,7 +1,9 @@
 [package]
-name = "queuey"
+name = "quey"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "A per-project Q&A queue between agents and a human: CLI for agents, TUI for the human"
 
 [dependencies]
 chrono = "0.4.45"

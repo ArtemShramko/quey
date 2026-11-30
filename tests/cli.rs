@@ -4,22 +4,22 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use queuey::model::Answer;
-use queuey::store::Store;
+use quey::model::Answer;
+use quey::store::Store;
 
 const WITH_OPTIONS: &str = r#"{"context":"Picking a backend","question":"Which backend?","options":[{"label":"Files","pros":["no deps"],"cons":["no queries"]},{"label":"SQLite","pros":["queries"],"cons":["C build"]}]}"#;
 const NO_OPTIONS: &str =
     r#"{"context":"Need a name","question":"What should the project be called?","options":[]}"#;
 
 fn run(dir: &Path, args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_queuey"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_quey"))
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn queuey");
+        .expect("spawn quey");
     let mut handle = child.stdin.take().expect("stdin");
     if let Some(input) = stdin {
         handle.write_all(input.as_bytes()).expect("write stdin");
@@ -99,14 +99,14 @@ fn free_text_answer_reads_back() {
         .answer(
             "q0001",
             Answer::FreeText {
-                text: "call it queuey".into(),
+                text: "call it quey".into(),
             },
         )
         .unwrap();
     let (_, out, _) = run(dir.path(), &["get", "q0001"], None);
     let q = json(&out);
     assert_eq!(q["answer"]["kind"], "free_text");
-    assert_eq!(q["answer"]["text"], "call it queuey");
+    assert_eq!(q["answer"]["text"], "call it quey");
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn list_in_a_fresh_dir_prints_empty_array_and_creates_nothing() {
     let (code, out, _) = run(dir.path(), &["list"], None);
     assert_eq!(code, 0);
     assert_eq!(out.trim(), "[]");
-    assert!(!dir.path().join(".queuey").exists());
+    assert!(!dir.path().join(".quey").exists());
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn instructions_print_the_agent_guide() {
     let dir = tempfile::tempdir().unwrap();
     let (code, out, _) = run(dir.path(), &["instructions"], None);
     assert_eq!(code, 0);
-    assert!(out.contains("queuey ask"));
+    assert!(out.contains("quey ask"));
     assert!(out.contains("\"kind\": \"free_text\""));
     assert!(out.contains("Exit codes"));
 }

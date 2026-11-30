@@ -1,4 +1,4 @@
-# queuey
+# quey
 
 A per-project Q&A queue between agents and you. Agents post questions with the CLI, you answer them in a terminal UI, agents read the answers back.
 
@@ -8,18 +8,18 @@ A per-project Q&A queue between agents and you. Agents post questions with the C
 cargo install --path .
 ```
 
-or `cargo build --release` and put `target/release/queuey` on your PATH.
+or `cargo build --release` and put `target/release/quey` on your PATH.
 
 ## Use
 
 From the project root:
 
 ```
-queuey                  # open the TUI
-queuey instructions     # what agents are told; point them at it
+quey                  # open the TUI
+quey instructions     # what agents are told; point them at it
 ```
 
-The queue lives in `./.queuey/questions/`, one JSON file per question. Add `.queuey/` to the project's `.gitignore` if questions should not be committed.
+The queue lives in `./.quey/questions/`, one JSON file per question. Add `.quey/` to the project's `.gitignore` if questions should not be committed.
 
 ## Keys
 
@@ -36,14 +36,18 @@ The queue lives in `./.queuey/questions/`, one JSON file per question. Add `.que
 
 ## Skill for Claude Code
 
-`.claude/skills/queuey/SKILL.md` teaches an agent when and how to use the queue. It loads for sessions started in this repository; for other projects copy the folder to `~/.claude/skills/queuey/`.
+`.claude/skills/quey/SKILL.md` teaches an agent when and how to use the queue. It loads for sessions started in this repository; for other projects copy the folder to `~/.claude/skills/quey/`.
 
 ## Agent commands
 
 ```
-queuey ask question.json        # or pipe JSON on stdin; prints {"id","status"}
-queuey list --status posed      # JSON array
-queuey get q0001                # one question with its answer
+quey ask question.json        # or pipe JSON on stdin; prints {"id","status"}
+quey list --status posed      # JSON array
+quey get q0001                # one question with its answer
 ```
 
-`queuey instructions` prints the full guide, including the question JSON format.
+`quey instructions` prints the full guide, including the question JSON format.
+
+## License
+
+MIT, see LICENSE.
