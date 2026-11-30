@@ -123,7 +123,7 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let question_lines = wrap_words(&question.question, inner.width as usize);
-    let question_height = (question_lines.len() as u16).min(inner.height / 2).max(1);
+    let question_height = (question_lines.len() as u16).min(inner.height.saturating_sub(8)).max(1);
     let context_height = if app.show_context {
         let lines = wrap_words(&question.context, inner.width.saturating_sub(2) as usize);
         (lines.len() as u16 + 2).min(inner.height / 2)
