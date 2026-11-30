@@ -62,6 +62,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('j') | KeyCode::Down => app.move_selection(1),
         KeyCode::Char('k') | KeyCode::Up => app.move_selection(-1),
         KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
+        KeyCode::PageDown | KeyCode::Char('J') => app.scroll_question(5),
+        KeyCode::PageUp | KeyCode::Char('K') => app.scroll_question(-5),
         KeyCode::Enter => app.activate(),
         KeyCode::Esc if app.focus == Focus::Options => app.focus = Focus::Questions,
         KeyCode::Char('f') => app.cycle_filter(),

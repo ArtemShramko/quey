@@ -62,6 +62,8 @@ pub struct App {
     pub mode: Mode,
     pub filter: Filter,
     pub show_context: bool,
+    /// First visible line of a long question text (PgUp/PgDn).
+    pub question_scroll: u16,
     pub status_line: Option<String>,
     pub should_quit: bool,
     pub questions_state: ListState,
@@ -79,6 +81,7 @@ impl App {
             mode: Mode::Browse,
             filter: Filter::Posed,
             show_context: false,
+            question_scroll: 0,
             status_line: None,
             should_quit: false,
             questions_state: ListState::default(),
@@ -154,6 +157,7 @@ impl App {
                 }
                 self.selected = step(self.selected, delta, self.items.len() - 1);
                 self.option_selected = 0;
+                self.question_scroll = 0;
             }
             Focus::Options => {
                 let max = self.current_question().map_or(0, |q| q.options.len());
@@ -173,12 +177,23 @@ impl App {
         self.filter = self.filter.next();
         self.selected = 0;
         self.option_selected = 0;
+        self.question_scroll = 0;
         self.focus = Focus::Questions;
         self.reload();
     }
 
     pub fn toggle_context(&mut self) {
         self.show_context = !self.show_context;
+    }
+
+    /// Scrolls the question text; the renderer clamps the offset to the text.
+    pub fn scroll_question(&mut self, delta: i32) {
+        self.question_scroll = if delta < 0 {
+            self.question_scroll
+                .saturating_sub(delta.unsigned_abs() as u16)
+        } else {
+            self.question_scroll.saturating_add(delta as u16)
+        };
     }
 
     /// Enter in browse mode: open the options, save an option, or start free text.

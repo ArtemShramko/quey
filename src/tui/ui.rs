@@ -123,7 +123,9 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let question_lines = wrap_words(&question.question, inner.width as usize);
-    let question_height = (question_lines.len() as u16).min(inner.height.saturating_sub(8)).max(1);
+    let question_height = (question_lines.len() as u16)
+        .min(inner.height.saturating_sub(8))
+        .max(1);
     let context_height = if app.show_context {
         let lines = wrap_words(&question.context, inner.width.saturating_sub(2) as usize);
         (lines.len() as u16 + 2).min(inner.height / 2)
@@ -139,12 +141,29 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     ])
     .areas(inner);
 
+    let max_scroll = (question_lines.len() as u16).saturating_sub(question_area.height);
+    app.question_scroll = app.question_scroll.min(max_scroll);
     frame.render_widget(
         Paragraph::new(question.question.as_str())
             .bold()
-            .wrap(Wrap { trim: false }),
+            .wrap(Wrap { trim: false })
+            .scroll((app.question_scroll, 0)),
         question_area,
     );
+    if max_scroll > 0 {
+        let hint = format!(
+            " PgUp/PgDn scroll, {} more lines ",
+            max_scroll - app.question_scroll
+        );
+        let hint_width = (hint.chars().count() as u16).min(question_area.width);
+        let hint_area = Rect {
+            x: question_area.x + question_area.width - hint_width,
+            y: question_area.y + question_area.height.saturating_sub(1),
+            width: hint_width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(hint).dim().right_aligned(), hint_area);
+    }
     if app.show_context {
         frame.render_widget(
             Paragraph::new(question.context.as_str())
@@ -242,7 +261,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let keys = match (&app.mode, app.focus) {
         (Mode::FreeText { .. }, _) => "type your answer   Enter save   Esc cancel",
         (Mode::Browse, Focus::Questions) => {
-            "j/k move   Enter open   Tab options   f filter   c context   r reload   q quit"
+            "j/k move   Enter open   Tab options   PgUp/PgDn scroll text   f filter   c context   r reload   q quit"
         }
         (Mode::Browse, Focus::Options) => {
             "j/k move   Enter answer   Esc back   Tab questions   c context   q quit"
