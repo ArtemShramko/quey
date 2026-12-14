@@ -361,6 +361,33 @@ mod tests {
     }
 
     #[test]
+    fn paste_is_literal_in_the_editor_and_ignored_in_browse_mode() {
+        use crate::tui::{Event, KeyCode, KeyEvent, KeyModifiers, handle_event};
+
+        let (dir, store) = store_with(1);
+        let mut app = App::new(store);
+        handle_event(&mut app, Event::Paste("q\r\nf".into()));
+        assert!(!app.should_quit);
+        assert_eq!(app.filter, Filter::Posed);
+        app.activate();
+        app.move_selection(2);
+        app.activate();
+        app.input_char('a');
+        let lines = "q\r\nf\rj\t界\x08\n🙂".repeat(500);
+        handle_event(&mut app, Event::Paste(lines));
+        assert!(app.current_is_open());
+        assert!(!app.should_quit);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        handle_event(&mut app, enter);
+        assert_eq!(
+            Store::open(dir.path()).get("q0001").unwrap().answer,
+            Some(Answer::FreeText {
+                text: format!("a{}", "q\nf\nj\t界\x08\n🙂".repeat(500))
+            })
+        );
+    }
+
+    #[test]
     fn filter_cycles_and_answered_questions_take_no_input() {
         let (_dir, store) = store_with(1);
         let mut app = App::new(store);
@@ -378,6 +405,41 @@ mod tests {
         assert_eq!(app.filter, Filter::All);
         app.cycle_filter();
         assert_eq!(app.filter, Filter::Posed);
+    }
+
+    fn saved_free_text_screen(text: String) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (_dir, store) = store_with(1);
+        store.answer("q0001", Answer::FreeText { text }).unwrap();
+        let mut app = App::new(store);
+        app.cycle_filter();
+        let question = app.items[0].as_mut().unwrap();
+        question.options[0].pros.push("second pro".into());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn saved_free_text_uses_spare_rows_without_displacing_options() {
+        let text = format!("one\ntwo\nleft\tright\x08\n{}", "more\n".repeat(21));
+        let screen = saved_free_text_screen(text);
+        assert!(screen.contains("left⇥right�"));
+        assert!(screen.contains("quey get q0001"));
+        assert!(screen.contains("1. A"));
+        assert!(screen.contains("second pro"));
+        assert!(screen.contains("2. B"));
+        assert!(screen.contains("3. Free text"));
+    }
+
+    #[test]
+    fn saved_free_text_hints_when_arabic_graphemes_wrap() {
+        let text = format!("one\n{}\n{}end", "لا".repeat(42), "لا".repeat(42));
+        assert!(saved_free_text_screen(text).contains("quey get q0001"));
     }
 
     #[test]
