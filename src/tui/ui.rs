@@ -1,10 +1,12 @@
 //! Rendering. Reads `App`, writes only the two `ListState`s.
 
 use ratatui::Frame;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::app::{App, Filter, Focus, Mode};
 use crate::model::{Answer, Question};
@@ -19,7 +21,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_footer(frame, app, footer);
     if let Mode::FreeText { buffer } = &app.mode {
         let id = app.current_id().unwrap_or_default();
-        draw_input(frame, &id, buffer);
+        draw_input(frame, &id, buffer, main);
     }
 }
 
@@ -132,7 +134,18 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         0
     };
-    let answer_height = if question.is_answered() { 2 } else { 0 };
+    let options = option_items(&question, inner.width);
+    let answer_height = match &question.answer {
+        Some(Answer::FreeText { text }) => {
+            let options_height = options.iter().map(ListItem::height).sum::<usize>() + 2;
+            let occupied =
+                usize::from(question_height) + usize::from(context_height) + options_height;
+            let available = usize::from(inner.height).saturating_sub(occupied);
+            (text.lines().count() + 1).min(available.max(2)) as u16
+        }
+        Some(Answer::Choice { .. }) => 2,
+        None => 0,
+    };
     let [question_area, context_area, answer_area, options_area] = Layout::vertical([
         Constraint::Length(question_height),
         Constraint::Length(context_height),
@@ -179,18 +192,40 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
             Answer::Choice { index, label } => {
                 format!("Answered {when}: option {} ({label})", index + 1)
             }
-            Answer::FreeText { text } => format!("Answered {when}: free text \"{text}\""),
+            Answer::FreeText { text } => {
+                let text: String = text.graphemes(true).map(answer_symbol).collect();
+                format!("Answered {when}: free text \"{text}\"")
+            }
         };
+        if matches!(answer, Answer::FreeText { .. }) && answer_may_overflow(&text, answer_area) {
+            let hint = format!(" quey get {} (full answer) ", question.id);
+            frame.render_widget(
+                Paragraph::new(hint).green(),
+                Rect::new(inner.x, inner.bottom(), inner.width, 1),
+            );
+        }
         frame.render_widget(
             Paragraph::new(text).green().wrap(Wrap { trim: false }),
             answer_area,
         );
     }
-    draw_options(frame, app, &question, options_area);
+    draw_options(frame, app, question.is_answered(), options, options_area);
 }
 
-fn draw_options(frame: &mut Frame, app: &mut App, question: &Question, area: Rect) {
-    let text_width = area.width.saturating_sub(9) as usize;
+// Paragraph wraps individual graphemes, which can be wider than the whole string.
+fn answer_may_overflow(text: &str, area: Rect) -> bool {
+    text.lines().enumerate().any(|(row, line)| {
+        row >= usize::from(area.height)
+            || line
+                .graphemes(true)
+                .map(|symbol| usize::from(symbol.cell_width()))
+                .sum::<usize>()
+                > usize::from(area.width)
+    })
+}
+
+fn option_items(question: &Question, width: u16) -> Vec<ListItem<'_>> {
+    let text_width = width.saturating_sub(9) as usize;
     let mut items: Vec<ListItem> = question
         .options
         .iter()
@@ -217,8 +252,17 @@ fn draw_options(frame: &mut Frame, app: &mut App, question: &Question, area: Rec
         ]),
         Line::from(vec![Span::raw("   "), "type your own answer".dim()]),
     ])));
+    items
+}
 
-    let title = if question.is_answered() {
+fn draw_options(
+    frame: &mut Frame,
+    app: &mut App,
+    answered: bool,
+    items: Vec<ListItem<'_>>,
+    area: Rect,
+) {
+    let title = if answered {
         " Options offered "
     } else if app.focus == Focus::Options {
         " Options: Enter answers, Esc goes back "
@@ -226,7 +270,7 @@ fn draw_options(frame: &mut Frame, app: &mut App, question: &Question, area: Rec
         " Options: Tab or Enter to choose "
     };
     let mut list = List::new(items).block(Block::bordered().title(title));
-    if question.is_answered() {
+    if answered {
         app.options_state.select(None);
     } else {
         let highlight = if app.focus == Focus::Options {
@@ -275,10 +319,14 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(status).yellow(), right);
 }
 
-fn draw_input(frame: &mut Frame, id: &str, buffer: &str) {
-    let area = frame.area();
-    let width = (area.width * 7 / 10).clamp(area.width.min(24), area.width);
-    let height = 3.min(area.height);
+fn draw_input(frame: &mut Frame, id: &str, buffer: &str, area: Rect) {
+    let width = ((u32::from(area.width) * 7 / 10) as u16).clamp(area.width.min(24), area.width);
+    let border = if width >= 3 && area.height >= 3 { 2 } else { 0 };
+    let lines: Vec<_> = buffer
+        .rsplit('\n')
+        .take(usize::from(area.height - border))
+        .collect();
+    let height = lines.len() as u16 + border;
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height - height) / 2,
@@ -286,19 +334,50 @@ fn draw_input(frame: &mut Frame, id: &str, buffer: &str) {
         height,
     };
     frame.render_widget(Clear, popup);
-    let block = Block::bordered()
-        .title(format!(" Free text answer for {id} "))
-        .title_bottom(" Enter saves   Esc cancels ");
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-    let visible_width = inner.width.saturating_sub(1) as usize;
-    let chars: Vec<char> = buffer.chars().collect();
-    let start = chars.len().saturating_sub(visible_width);
-    let visible: String = chars[start..].iter().collect();
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::raw(visible), "▏".yellow()])),
-        inner,
-    );
+    let inner = if border > 0 {
+        let block = Block::bordered()
+            .title(format!(" Free text answer for {id} "))
+            .title_bottom(" Enter saves   Esc cancels ");
+        frame.render_widget(&block, popup);
+        block.inner(popup)
+    } else {
+        popup
+    };
+    for (i, (row, text)) in inner.rows().rev().zip(lines).enumerate() {
+        let line = input_line(text, row.width, i == 0);
+        frame.buffer_mut().set_line(row.x, row.y, &line, row.width);
+    }
+}
+
+fn answer_symbol(symbol: &str) -> &str {
+    match symbol {
+        "\t" => "⇥",
+        "\n" | "\r\n" => "\n",
+        _ if symbol.contains(char::is_control) => "�",
+        _ => symbol,
+    }
+}
+
+// Ratatui draws each grapheme separately. Measuring a whole string can merge
+// adjacent letters (e.g. Arabic lam and alef) and place the cursor too early.
+fn input_line(text: &str, width: u16, cursor: bool) -> Line<'_> {
+    let mut remaining = width.saturating_sub(u16::from(cursor));
+    let mut spans = Vec::new();
+    for symbol in text.graphemes(true).rev().map(answer_symbol) {
+        let cells = symbol.cell_width();
+        if cells > remaining {
+            break;
+        }
+        if cells > 0 {
+            spans.push(Span::raw(symbol));
+            remaining -= cells;
+        }
+    }
+    spans.reverse();
+    if cursor {
+        spans.push("▏".yellow());
+    }
+    Line::from(spans)
 }
 
 /// Word-wraps to `width` columns; words longer than the width overflow.
@@ -328,6 +407,74 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::wrap_words;
+    use ratatui::{Terminal, backend::TestBackend, buffer::CellWidth};
+
+    fn input_row(draft: &str) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        terminal
+            .draw(|frame| super::draw_input(frame, "q0001", draft, frame.area()))
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        (1..19).map(|x| screen[(x, 1)].symbol()).collect()
+    }
+
+    #[test]
+    fn editor_positions_cursor_after_rendered_cells() {
+        assert!(input_row("لاxyz").starts_with("لاxyz▏"));
+        for symbol in ["界", "👩‍💻", "ｶﾞ"] {
+            let padding = " ".repeat(usize::from(symbol.cell_width() - 1));
+            assert_eq!(input_row(symbol).trim_end(), format!("{symbol}{padding}▏"));
+        }
+    }
+
+    #[test]
+    fn editor_clips_whole_graphemes_from_the_left() {
+        assert_eq!(input_row("1234567890abcde لاxyz"), "567890abcde لاxyz▏");
+        let draft = format!("{}e\u{301}{}", "界".repeat(70_000), "b".repeat(16));
+        assert_eq!(input_row(&draft), format!("e\u{301}{}▏", "b".repeat(16)));
+    }
+
+    #[test]
+    fn editor_shows_pasted_controls() {
+        assert!(input_row("A\tB").starts_with("A⇥B▏"));
+        assert!(input_row("\x08").starts_with("�▏"));
+        assert!(input_row("\x1bX\x7f\u{9b}").starts_with("�X��▏"));
+    }
+
+    #[test]
+    fn tall_editor_keeps_blank_answer_error_and_cursor_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::App::new(crate::store::Store::open(dir.path()));
+        app.mode = super::Mode::FreeText {
+            buffer: "\n".repeat(10),
+        };
+        app.submit_free_text();
+        for height in [8, 3, 2] {
+            let mut terminal = Terminal::new(TestBackend::new(48, height)).unwrap();
+            terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+            let screen = terminal.backend().buffer();
+            let footer: String = (0..48).map(|x| screen[(x, height - 1)].symbol()).collect();
+            assert!(footer.contains("a free text answer must not be blank"));
+            assert!(screen.content().iter().any(|cell| cell.symbol() == "▏"));
+        }
+    }
+
+    #[test]
+    fn multiline_editor_shows_the_end_of_the_draft_and_cursor() {
+        let mut terminal = Terminal::new(TestBackend::new(48, 8)).unwrap();
+        let draft = format!(
+            "{}previous line\n{}end",
+            "older\n".repeat(20),
+            "界".repeat(50)
+        );
+        terminal
+            .draw(|frame| super::draw_input(frame, "q0001", &draft, frame.area()))
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        let row = |y| (0..48).map(|x| screen[(x, y)].symbol()).collect::<String>();
+        assert!(row(5).contains("previous line"));
+        assert!(row(6).contains("end▏"));
+    }
 
     #[test]
     fn wraps_on_words_and_keeps_blank_lines() {

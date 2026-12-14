@@ -25,15 +25,27 @@ pub fn run() -> io::Result<()> {
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    // Only Crossterm's Unix input backend emits Event::Paste.
+    #[cfg(unix)]
+    let _paste_guard = {
+        use ratatui::crossterm::execute;
+
+        struct PasteGuard;
+        impl Drop for PasteGuard {
+            fn drop(&mut self) {
+                let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+            }
+        }
+
+        execute!(io::stdout(), event::EnableBracketedPaste)?;
+        PasteGuard
+    };
     let mut last_scan = Instant::now();
     while !app.should_quit {
         terminal.draw(|frame| ui::draw(frame, app))?;
         let timeout = TICK.saturating_sub(last_scan.elapsed());
-        if event::poll(timeout)?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            handle_key(app, key);
+        if event::poll(timeout)? {
+            handle_event(app, event::read()?);
         }
         if last_scan.elapsed() >= TICK {
             app.reload();
@@ -41,6 +53,18 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn handle_event(app: &mut App, event: Event) {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => handle_key(app, key),
+        Event::Paste(text) => {
+            if let Mode::FreeText { buffer } = &mut app.mode {
+                buffer.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) {
