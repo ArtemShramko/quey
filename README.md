@@ -19,7 +19,7 @@ quey                  # open the TUI
 quey instructions     # what agents are told; point them at it
 ```
 
-The queue lives in `./.quey/questions/`, one JSON file per question. Add `.quey/` to the project's `.gitignore` if questions should not be committed.
+The queue lives in `<root>/.quey/questions/`, one JSON file per question. `quey` walks up from the current directory to the nearest existing `.quey/questions/` (stopping before `$HOME`), falling back to the current directory; pass `-C <dir>` / `--dir <dir>` or set `QUEY_DIR` to override it. Add `.quey/` to the project's `.gitignore` if questions should not be committed.
 
 ## Keys
 
@@ -32,11 +32,15 @@ The queue lives in `./.quey/questions/`, one JSON file per question. Add `.quey/
 | f | filter: posed (default), answered, all |
 | c | show or hide the agent's context notes |
 | r | reload now (the list also refreshes every second) |
-| J / K | scroll a long question |
+| J / K, g / G | scroll a long question (5 lines, top, bottom) |
+| [ / ] | scroll a long context block |
+| v | view the full question, context, options and answer in `$PAGER` (`less`) |
 | PgUp / PgDn | select a session in the Sessions pane; press again to move |
 | Enter, on a session | bring that session's terminal to the front |
 | j / k, arrows, Tab, Esc, on a session | back to where you were |
 | q | quit |
+
+In the free-text editor: `Left` / `Right` move the cursor, `Home` / `Ctrl+A` and `End` / `Ctrl+E` jump to line ends, `Backspace` / `Delete` / `Ctrl+W` / `Ctrl+U` edit, `Ctrl+J` / `Shift+Enter` / `Alt+Enter` insert a newline, `Enter` saves, and `Esc` cancels.
 
 ## Sessions
 
@@ -90,19 +94,22 @@ PgUp or PgDn selects a session and Enter brings its terminal to the front. Only 
 
 - With neither, on macOS quey brings the session's app forward, if it is a different app from the one quey runs in.
 
-## Skill for Claude Code
+## Skills for agents
 
-`.claude/skills/quey/SKILL.md` teaches an agent when and how to use the queue. It loads for sessions started in this repository; for other projects copy the folder to `~/.claude/skills/quey/`.
+- **Claude Code:** `.claude/skills/quey/SKILL.md` loads for sessions started in this repository; for other projects copy the folder to `~/.claude/skills/quey/`.
+- **Antigravity (`agy`):** `.agents/skills/quey/SKILL.md` teaches `agy` when to use `quey` vs `ask_question`, how to block asynchronously with `quey wait`, and how to drop obsolete questions; copy or symlink it into your project's `.agents/skills/quey/` or `~/.agents/skills/quey/`.
 
 ## Agent commands
 
 ```
-quey ask question.json        # or pipe JSON on stdin; prints {"id","status"}
-quey list --status posed      # JSON array
-quey get q0001                # one question with its answer
+quey ask question.json            # or pipe JSON on stdin; prints {"id","status"}
+quey list --status posed          # JSON array
+quey get q0001                    # one question with its answer
+quey wait q0001                   # block until answered (--any, --timeout SECS)
+quey drop q0001                   # delete an unanswered question
 ```
 
-`quey instructions` prints the full guide, including the question JSON format.
+Pass `-C <dir>` / `--dir <dir>` or set `QUEY_DIR` on any command to target a specific project directory. `quey instructions` prints the full guide, including the question JSON format.
 
 ## License
 
