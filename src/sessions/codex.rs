@@ -4,8 +4,7 @@
 //! Codex keeps no list of running sessions, so the process table says what is
 //! running and the rollout says what it is doing and how much it has used.
 
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -28,6 +27,8 @@ const FIRST_CHUNK: u64 = 64 * 1024;
 const USAGE_SEARCH: u64 = 1024 * 1024;
 /// The first line holds the session's base instructions and runs to tens of KB.
 const MAX_META_LINE: u64 = 4 * 1024 * 1024;
+/// Codex creates its first thread at most this long after it starts.
+const THREAD_START_SECS: u64 = 15;
 /// File times have coarser resolution than process start times.
 const MTIME_SLACK_SECS: u64 = 2;
 
@@ -41,7 +42,9 @@ pub(crate) struct Cache {
 struct Meta {
     id: String,
     cwd: PathBuf,
-    subagent: bool,
+    created: u64,
+    /// Started in the CLI: not a subagent, desktop or IDE thread.
+    cli: bool,
 }
 
 /// What a rollout says so far, and how much of it has been read.
@@ -73,16 +76,18 @@ pub(crate) fn sessions(
     cache: &mut Cache,
     now: u64,
 ) -> Vec<Session> {
-    let mut live: Vec<&Proc> = procs
+    let live: Vec<_> = procs
         .iter()
         .filter(|p| is_session(p, procs, root))
+        .map(|p| {
+            let codex_home = p.codex_home.clone();
+            let codex_home = codex_home.or_else(|| home.map(|h| h.join(".codex")));
+            (p, codex_home, p.cwd.as_deref().map(canonical))
+        })
         .collect();
-    // The newest process takes the newest rollout.
-    live.sort_by_key(|p| Reverse((p.start_time, p.pid)));
     let mut listings: HashMap<PathBuf, Vec<Rollout>> = HashMap::new();
-    let mut claimed: HashSet<PathBuf> = HashSet::new();
     let mut rows = Vec::new();
-    for process in live {
+    for (process, codex_home, cwd) in &live {
         let mut session = Session {
             agent: Agent::Codex,
             pid: process.pid,
@@ -90,24 +95,28 @@ pub(crate) fn sessions(
             state: State::Idle,
             usage: Vec::new(),
         };
-        let codex_home = process
-            .codex_home
-            .clone()
-            .or_else(|| home.map(|h| h.join(".codex")));
-        if let (Some(codex_home), Some(cwd)) = (codex_home, &process.cwd) {
-            let cwd = canonical(cwd);
+        if let (Some(codex_home), Some(cwd)) = (codex_home, cwd) {
+            // Write times cannot tell apart processes that share a folder, so
+            // there each one gets the thread created right after it started.
+            let started = process.start_time;
+            let peers = live.iter().filter(|(p, h, c)| {
+                p.pid != process.pid && h.as_ref() == Some(codex_home) && c.as_ref() == Some(cwd)
+            });
+            let peers: Vec<u64> = peers.map(|(p, ..)| p.start_time).collect();
+            let until = peers.iter().copied().filter(|at| *at > started);
+            let until = until.fold(started + THREAD_START_SECS, u64::min);
             let listing = listings
                 .entry(codex_home.clone())
                 .or_insert_with(|| list_rollouts(&codex_home.join("sessions")));
             let found = listing.iter().find(|rollout| {
                 rollout.modified + MTIME_SLACK_SECS >= process.start_time
-                    && !claimed.contains(&rollout.path)
-                    && cache
-                        .meta(&rollout.path)
-                        .is_some_and(|meta| !meta.subagent && meta.cwd == cwd)
+                    && cache.meta(&rollout.path).is_some_and(|meta| {
+                        meta.cli
+                            && meta.cwd == *cwd
+                            && (peers.is_empty() || (started..until).contains(&meta.created))
+                    })
             });
             if let Some(rollout) = found {
-                claimed.insert(rollout.path.clone());
                 let tail = cache.tail(&rollout.path, rollout.len);
                 if tail.working {
                     session.state = State::Working;
@@ -122,7 +131,7 @@ pub(crate) fn sessions(
                     })
                     .collect();
                 if let Some(meta) = cache.meta(&rollout.path) {
-                    session.name = thread_name(&codex_home, &meta.id)
+                    session.name = thread_name(codex_home, &meta.id)
                         .unwrap_or_else(|| meta.id.chars().take(8).collect());
                 }
             }
@@ -240,10 +249,15 @@ fn read_meta(path: &Path) -> Option<Meta> {
     let payload = value.get("payload")?;
     let subagent = payload.get("thread_source").and_then(Value::as_str) == Some("subagent")
         || payload.get("source").is_some_and(Value::is_object);
+    let originator = payload.get("originator").and_then(Value::as_str);
+    let created = payload.get("timestamp").and_then(Value::as_str);
     Some(Meta {
         id: payload.get("id")?.as_str()?.to_string(),
         cwd: canonical(Path::new(payload.get("cwd")?.as_str()?)),
-        subagent,
+        created: created
+            .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+            .map_or(0, |time| time.timestamp() as u64),
+        cli: !subagent && originator.is_none_or(|o| ["codex-tui", "codex_cli_rs"].contains(&o)),
     })
 }
 
@@ -424,6 +438,13 @@ mod tests {
             self.write(id, age, &meta, lines)
         }
 
+        /// A rollout for `self.root` whose thread was created `created` seconds ago.
+        fn thread(&self, id: &str, created: u64, age: u64, lines: &[&str]) {
+            let at = chrono::DateTime::from_timestamp((self.now - created) as i64, 0);
+            let at = format!(r#","timestamp":"{}""#, at.unwrap().to_rfc3339());
+            self.write(id, age, &self.meta(id, &self.root, &at), lines);
+        }
+
         fn write(&self, id: &str, age: u64, meta: &str, lines: &[&str]) -> PathBuf {
             let path = self.home.join(format!(
                 "sessions/2026/12/17/rollout-2026-12-17T10-00-00-{id}.jsonl"
@@ -563,6 +584,12 @@ mod tests {
             r#","thread_source":"subagent","source":{"subagent":{}}"#,
         );
         f.write("dddddddd-4444", 6, &subagent, &[STARTED]);
+        let desktop = f.meta(
+            "ffffffff-6666",
+            &f.root,
+            r#","thread_source":"user","originator":"Codex Desktop""#,
+        );
+        f.write("ffffffff-6666", 7, &desktop, &[STARTED]);
         f.rollout("aaaaaaaa-1111", 30, &[STARTED, COMPLETE]);
         let rows = f.scan(&[f.process(7, 60)]);
         assert_eq!(rows.len(), 1);
@@ -571,12 +598,13 @@ mod tests {
     }
 
     #[test]
-    fn two_processes_take_two_rollouts_and_a_new_one_has_none() {
+    fn processes_sharing_a_folder_take_the_thread_created_after_they_started() {
         let f = fixture();
-        f.rollout("aaaaaaaa-1111", 50, &[STARTED, COMPLETE]);
-        f.rollout("bbbbbbbb-2222", 10, &[STARTED]);
-        // Written before any of these processes started.
-        f.rollout("eeeeeeee-5555", 500, &[STARTED]);
+        // The older session wrote last, so write times would swap the two.
+        f.thread("aaaaaaaa-1111", 99, 1, &[STARTED]);
+        f.thread("bbbbbbbb-2222", 39, 10, &[STARTED, COMPLETE]);
+        // Created before any of these processes started.
+        f.thread("eeeeeeee-5555", 500, 2, &[STARTED]);
         let rows = f.scan(&[f.process(1, 100), f.process(2, 40), f.process(3, 5)]);
         let summary: Vec<_> = rows
             .iter()
@@ -585,8 +613,8 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                (1, "aaaaaaaa", State::Idle),
-                (2, "bbbbbbbb", State::Working),
+                (1, "aaaaaaaa", State::Working),
+                (2, "bbbbbbbb", State::Idle),
                 (3, "", State::Idle),
             ]
         );
