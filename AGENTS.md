@@ -79,7 +79,7 @@ Drop an obsolete unanswered question:
 quey drop q0001
 ```
 
-Deletes the file only if its status is `posed`, printing `{"id":"q0001","status":"dropped"}`. Refuses with exit code 1 if the question is already answered or does not exist.
+Removes the question only if its status is `posed`, printing `{"id":"q0001","status":"dropped"}`. The id is not used again. Refuses with exit code 1 if the question is already answered or does not exist.
 
 ## Reading the answer
 

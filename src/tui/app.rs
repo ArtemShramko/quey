@@ -126,8 +126,12 @@ impl App {
         self.store.root()
     }
 
-    /// Rescans the queue, keeping the selection on the same question id.
+    /// Rescans the queue, keeping the selection on the same question id. Waits
+    /// while the editor is open, so the draft stays with its question.
     pub fn reload(&mut self) {
+        if self.mode != Mode::Browse {
+            return;
+        }
         let current_id = self.current_id();
         let filter = self.filter;
         match self.store.list_cached(&mut self.list_cache) {
@@ -142,16 +146,17 @@ impl App {
                 return;
             }
         }
-        if let Some(id) = current_id
+        if let Some(id) = &current_id
             && let Some(pos) = self
                 .items
                 .iter()
-                .position(|item| item.as_ref().is_ok_and(|q| q.id == id))
+                .position(|item| item.as_ref().is_ok_and(|q| q.id == *id))
         {
             self.selected = pos;
         }
         self.clamp();
-        if !self.current_is_open() {
+        if self.current_id() != current_id || !self.current_is_open() {
+            self.option_selected = 0;
             if self.focus == Focus::Options {
                 self.focus = Focus::Questions;
             }
@@ -336,6 +341,7 @@ impl App {
         match self.store.answer(&id, answer) {
             Ok(_) => {
                 self.status_line = Some(format!("{id} answered"));
+                self.mode = Mode::Browse;
                 self.focus = Focus::Questions;
                 self.option_selected = 0;
             }
@@ -353,7 +359,6 @@ impl App {
             self.status_line = Some("a free text answer must not be blank".to_string());
             return;
         }
-        self.mode = Mode::Browse;
         self.submit(Answer::FreeText { text });
     }
 
@@ -772,6 +777,30 @@ mod tests {
         app.reload();
         assert_eq!(app.items.len(), 2);
         assert_eq!(app.current_id().as_deref(), Some("q0003"));
+    }
+
+    #[test]
+    fn a_dropped_question_takes_neither_its_highlight_nor_its_draft_elsewhere() {
+        let (dir, store) = store_with(3);
+        let agent = Store::open(dir.path());
+        let mut app = App::new(store);
+        app.activate();
+        app.move_selection(1); // option B of q0001
+        agent.drop_posed("q0001").unwrap();
+        app.reload();
+        assert_eq!(app.current_id().as_deref(), Some("q0002"));
+        assert_eq!((app.focus, app.option_selected), (Focus::Questions, 0));
+
+        app.activate();
+        app.move_selection(2);
+        app.activate(); // editor for q0002
+        app.input_str("draft");
+        agent.drop_posed("q0002").unwrap();
+        app.reload();
+        app.submit_free_text();
+        assert!(matches!(&app.mode, Mode::FreeText { buffer, .. } if buffer == "draft"));
+        assert!(app.status_line.as_deref().unwrap().contains("q0002"));
+        assert!(!agent.get("q0003").unwrap().is_answered());
     }
 
     #[test]

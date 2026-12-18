@@ -2,7 +2,7 @@
 //!
 //! `ask` reserves an id with `create_new`, writes a temp file and renames it
 //! over the reservation. The TUI answers by rewriting the file the same way.
-//! Readers skip zero-length files (a reservation still being written).
+//! Readers skip zero-length files (a reservation or a dropped question).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -231,19 +231,18 @@ impl Store {
         }
     }
 
-    /// Deletes an unanswered question. Refuses if already answered.
+    /// Empties an unanswered question's file, so its id is never used again.
+    /// Refuses if already answered.
     pub fn drop_posed(&self, id: &str) -> Result<(), StoreError> {
-        let question = self.get(id)?;
-        if question.status == Status::Answered {
+        self.get(id)?;
+        // Opened before the check: an answer renamed into place after it is a
+        // different file, which `set_len` does not touch.
+        let file = OpenOptions::new().write(true).open(self.path_for(id))?;
+        if self.get(id)?.is_answered() {
             return Err(StoreError::AlreadyAnswered(id.to_string()));
         }
-        match fs::remove_file(self.path_for(id)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Err(StoreError::NotFound(id.to_string()))
-            }
-            Err(e) => Err(e.into()),
-        }
+        file.set_len(0)?;
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Result<Question, StoreError> {
@@ -333,7 +332,7 @@ impl Store {
     }
 }
 
-/// `None` for a zero-length file: an id reserved by an `ask` still writing.
+/// `None` for a zero-length file: a reservation or a dropped question.
 fn load(path: &Path) -> Option<Loaded> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -569,10 +568,8 @@ mod tests {
         assert_eq!(after_answer[0].as_ref().unwrap().status, Status::Answered);
         assert_eq!(after_answer[1].as_ref().unwrap().status, Status::Posed);
 
-        // Dropping q2 removes it and evicts its cache entry.
         store.drop_posed(&q2.id).unwrap();
-        let after_drop = store.list_cached(&mut cache).unwrap();
-        assert_eq!(after_drop.len(), 1);
-        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(store.list_cached(&mut cache).unwrap().len(), 1);
+        assert_eq!(store.create(new_question("c")).unwrap().id, "q0003");
     }
 }
