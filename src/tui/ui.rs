@@ -202,20 +202,13 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let question_lines = wrap_preserve(&question.question, usize::from(inner.width));
-    let total_q_lines = question_lines.len().max(1);
+    let question_text = wrapped(&question.question).bold();
+    let total_q_lines = question_text.line_count(inner.width).max(1);
     let question_height = (total_q_lines.min(usize::from(u16::MAX)) as u16)
         .min(inner.height.saturating_sub(8))
         .max(1);
-    let ctx_lines = if app.show_context {
-        wrap_preserve(
-            &question.context,
-            usize::from(inner.width.saturating_sub(2)),
-        )
-    } else {
-        Vec::new()
-    };
-    let total_ctx_lines = ctx_lines.len();
+    let context_text = wrapped(&question.context).dim();
+    let total_ctx_lines = context_text.line_count(inner.width.saturating_sub(2));
     let context_height = if app.show_context {
         (total_ctx_lines.min(usize::from(u16::MAX)) as u16 + 2)
             .min(inner.height / 2)
@@ -254,11 +247,8 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         base_block
     };
     frame.render_widget(block, area);
-    let question_text: Text = question_lines.into_iter().map(Line::raw).collect();
     frame.render_widget(
-        Paragraph::new(question_text)
-            .bold()
-            .scroll((app.question_scroll, 0)),
+        question_text.scroll((app.question_scroll, 0)),
         question_area,
     );
 
@@ -273,10 +263,8 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
             let hint = format!(" [/] scroll, {} more ", max_ctx_scroll - app.context_scroll);
             ctx_block = ctx_block.title(Line::from(hint).dim().right_aligned());
         }
-        let ctx_text: Text = ctx_lines.into_iter().map(Line::raw).collect();
         frame.render_widget(
-            Paragraph::new(ctx_text)
-                .dim()
+            context_text
                 .scroll((app.context_scroll, 0))
                 .block(ctx_block),
             context_area,
@@ -592,92 +580,10 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Wraps text to `width` terminal columns while preserving indentation and
-/// breaking overlong tokens (URLs, paths) at grapheme boundaries. Rendered
-/// directly without a second Paragraph wrap, so line counts are exact.
-fn wrap_preserve(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    for raw in text.lines() {
-        let expanded = raw.replace('\t', "    ");
-        if expanded.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        let mut current_w = 0usize;
-        let mut at_line_start = true;
-        let mut rest = expanded.as_str();
-        while !rest.is_empty() {
-            let is_space = rest.chars().next().is_some_and(char::is_whitespace);
-            let split = rest
-                .char_indices()
-                .find(|(_, c)| c.is_whitespace() != is_space)
-                .map_or(rest.len(), |(i, _)| i);
-            let token = &rest[..split];
-            rest = &rest[split..];
-            let leading = at_line_start;
-            at_line_start = false;
-
-            if is_space {
-                if current.is_empty() && !leading {
-                    // Drop the space that triggered a soft wrap.
-                    continue;
-                }
-                let tw = display_width(token);
-                if current_w + tw <= width {
-                    current.push_str(token);
-                    current_w += tw;
-                } else if current.is_empty() {
-                    // Indentation wider than the pane: keep what fits.
-                    for g in token.graphemes(true) {
-                        let gw = usize::from(g.cell_width());
-                        if current_w + gw > width {
-                            break;
-                        }
-                        current.push_str(g);
-                        current_w += gw;
-                    }
-                } else {
-                    lines.push(std::mem::take(&mut current));
-                    current_w = 0;
-                }
-                continue;
-            }
-
-            let tw = display_width(token);
-            if current_w + tw <= width {
-                current.push_str(token);
-                current_w += tw;
-                continue;
-            }
-            if !current.is_empty() {
-                let trimmed = current.trim_end_matches(char::is_whitespace).to_string();
-                lines.push(trimmed);
-                current.clear();
-                current_w = 0;
-            }
-            if tw <= width {
-                current.push_str(token);
-                current_w = tw;
-            } else {
-                for g in token.graphemes(true) {
-                    let gw = usize::from(g.cell_width());
-                    if !current.is_empty() && current_w + gw > width {
-                        lines.push(std::mem::take(&mut current));
-                        current_w = 0;
-                    }
-                    current.push_str(g);
-                    current_w += gw;
-                }
-            }
-        }
-        lines.push(current);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
+/// Wraps the way it draws, so `line_count` gives the exact scroll range. Tabs
+/// become spaces because ratatui drops control characters.
+fn wrapped(text: &str) -> Paragraph<'static> {
+    Paragraph::new(text.replace('\t', "    ")).wrap(Wrap { trim: false })
 }
 
 fn display_width(s: &str) -> usize {
@@ -851,19 +757,6 @@ mod tests {
         );
         assert_eq!(wrap_words("a\n\nb", 20), vec!["a", "", "b"]);
         assert_eq!(wrap_words("", 20), vec![""]);
-    }
-
-    #[test]
-    fn wrap_preserve_keeps_indentation_and_breaks_long_tokens() {
-        assert_eq!(
-            super::wrap_preserve("    indented line here", 14),
-            vec!["    indented", "line here"]
-        );
-        assert_eq!(
-            super::wrap_preserve("abcdefghij", 4),
-            vec!["abcd", "efgh", "ij"]
-        );
-        assert_eq!(super::wrap_preserve("界界界界", 4), vec!["界界", "界界"]);
     }
 
     #[test]
