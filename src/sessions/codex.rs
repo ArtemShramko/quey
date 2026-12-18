@@ -45,6 +45,8 @@ struct Meta {
     created: u64,
     /// Started in the CLI: not a subagent, desktop or IDE thread.
     cli: bool,
+    /// Started by `codex exec`.
+    exec: bool,
 }
 
 /// What a rollout says so far, and how much of it has been read.
@@ -88,6 +90,7 @@ pub(crate) fn sessions(
     let mut listings: HashMap<PathBuf, Vec<Rollout>> = HashMap::new();
     let mut rows = Vec::new();
     for (process, codex_home, cwd) in &live {
+        let home_cwd = (codex_home, cwd);
         let mut session = Session {
             agent: Agent::Codex,
             pid: process.pid,
@@ -97,14 +100,21 @@ pub(crate) fn sessions(
         };
         if let (Some(codex_home), Some(cwd)) = (codex_home, cwd) {
             // Write times cannot tell apart processes that share a folder, so
-            // there each one gets the thread created right after it started.
-            let started = process.start_time;
-            let peers = live.iter().filter(|(p, h, c)| {
-                p.pid != process.pid && h.as_ref() == Some(codex_home) && c.as_ref() == Some(cwd)
-            });
-            let peers: Vec<u64> = peers.map(|(p, ..)| p.start_time).collect();
-            let until = peers.iter().copied().filter(|at| *at > started);
-            let until = until.fold(started + THREAD_START_SECS, u64::min);
+            // there a thread goes to the only one that had just started when
+            // it was created. A row that stays unmatched shows no state.
+            let exec = is_exec(process);
+            let peers: Vec<u64> = live
+                .iter()
+                .filter(|(p, h, c)| {
+                    p.pid != process.pid && is_exec(p) == exec && (h, c) == home_cwd
+                })
+                .map(|(p, ..)| p.start_time)
+                .collect();
+            let opened =
+                |at: u64, meta: &Meta| (at..at + THREAD_START_SECS).contains(&meta.created);
+            if !peers.is_empty() {
+                session.state = State::Other(String::new());
+            }
             let listing = listings
                 .entry(codex_home.clone())
                 .or_insert_with(|| list_rollouts(&codex_home.join("sessions")));
@@ -112,15 +122,20 @@ pub(crate) fn sessions(
                 rollout.modified + MTIME_SLACK_SECS >= process.start_time
                     && cache.meta(&rollout.path).is_some_and(|meta| {
                         meta.cli
+                            && meta.exec == exec
                             && meta.cwd == *cwd
-                            && (peers.is_empty() || (started..until).contains(&meta.created))
+                            && (peers.is_empty()
+                                || opened(process.start_time, &meta)
+                                    && !peers.iter().any(|at| opened(*at, &meta)))
                     })
             });
             if let Some(rollout) = found {
                 let tail = cache.tail(&rollout.path, rollout.len);
-                if tail.working {
-                    session.state = State::Working;
-                }
+                session.state = if tail.working {
+                    State::Working
+                } else {
+                    State::Idle
+                };
                 session.usage = tail
                     .limits
                     .iter()
@@ -140,6 +155,10 @@ pub(crate) fn sessions(
     }
     rows.sort_by_key(|(started, session)| (*started, session.pid));
     rows.into_iter().map(|(_, session)| session).collect()
+}
+
+fn is_exec(process: &Proc) -> bool {
+    process.args.iter().skip(1).any(|arg| arg == "exec")
 }
 
 fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
@@ -257,7 +276,9 @@ fn read_meta(path: &Path) -> Option<Meta> {
         created: created
             .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
             .map_or(0, |time| time.timestamp() as u64),
-        cli: !subagent && originator.is_none_or(|o| ["codex-tui", "codex_cli_rs"].contains(&o)),
+        cli: !subagent
+            && originator.is_none_or(|o| ["codex-tui", "codex_cli_rs", "codex_exec"].contains(&o)),
+        exec: originator == Some("codex_exec"),
     })
 }
 
@@ -615,9 +636,30 @@ mod tests {
             vec![
                 (1, "aaaaaaaa", State::Working),
                 (2, "bbbbbbbb", State::Idle),
-                (3, "", State::Idle),
+                (3, "", State::Other(String::new())),
             ]
         );
+        // Either of two processes could have created this one, so neither shows it.
+        f.thread("cccccccc-3333", 18, 0, &[STARTED]);
+        let rows = f.scan(&[f.process(4, 20), f.process(5, 19)]);
+        assert!(rows.iter().all(|s| s.name.is_empty()), "{rows:?}");
+    }
+
+    #[test]
+    fn an_exec_run_and_a_resumed_session_keep_their_own_threads() {
+        let f = fixture();
+        // Resumed: created long before its process started.
+        f.thread("aaaaaaaa-1111", 900, 5, &[STARTED]);
+        let exec = f.meta("bbbbbbbb-2222", &f.root, r#","originator":"codex_exec""#);
+        f.write("bbbbbbbb-2222", 1, &exec, &[STARTED]);
+        let run = Proc {
+            args: vec!["codex".into(), "exec".into(), "fix it".into()],
+            ..f.process(2, 40)
+        };
+        let rows = f.scan(&[f.process(1, 100), run]);
+        let names: Vec<_> = rows.iter().map(|s| (s.pid, s.name.as_str())).collect();
+        assert_eq!(names, vec![(1, "aaaaaaaa"), (2, "bbbbbbbb")]);
+        assert!(rows.iter().all(|s| s.state == State::Working));
     }
 
     #[test]
