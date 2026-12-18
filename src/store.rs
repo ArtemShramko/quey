@@ -4,10 +4,12 @@
 //! over the reservation. The TUI answers by rewriting the file the same way.
 //! Readers skip zero-length files (a reservation still being written).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::model::{Answer, NewQuestion, Question, Status};
 
@@ -58,7 +60,34 @@ pub struct LoadError {
 
 pub type Loaded = Result<Question, LoadError>;
 
+/// Metadata fingerprint used to skip re-reading unchanged question files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    pub(crate) fn from_meta(meta: &fs::Metadata) -> Self {
+        FileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            ino: std::os::unix::fs::MetadataExt::ino(meta),
+        }
+    }
+}
+
+/// Reuses parsed questions across scans when file metadata has not changed.
+#[derive(Default)]
+pub struct ListCache {
+    entries: HashMap<PathBuf, (FileStamp, Option<Loaded>)>,
+}
+
 pub struct Store {
+    root: PathBuf,
     dir: PathBuf,
 }
 
@@ -68,11 +97,52 @@ impl Store {
         Ok(Self::open(std::env::current_dir()?))
     }
 
+    /// Resolves the queue root: explicit `-C`/`--dir`, else `QUEY_DIR`, else
+    /// the nearest ancestor containing `.quey/questions` (stopping before
+    /// `$HOME`), else the current working directory.
+    pub fn resolve(explicit: Option<&Path>) -> io::Result<Store> {
+        if let Some(root) = explicit {
+            return Ok(Self::open(root));
+        }
+        if let Some(root) = std::env::var_os("QUEY_DIR").filter(|v| !v.is_empty()) {
+            return Ok(Self::open(PathBuf::from(root)));
+        }
+        let cwd = std::env::current_dir()?;
+        Ok(Self::discover(&cwd, std::env::home_dir().as_deref()))
+    }
+
+    /// Walks up from `cwd` to the nearest existing `.quey/questions`, stopping
+    /// before `home` (where `~/.quey/usage/` lives). Falls back to `cwd`.
+    pub fn discover(cwd: &Path, home: Option<&Path>) -> Store {
+        let home = home.map(canonical);
+        let mut cur = canonical(cwd);
+        loop {
+            if cur.join(QUEUE_DIR).join(QUESTIONS_DIR).is_dir() {
+                return Self::open(cur);
+            }
+            if home.as_deref() == Some(cur.as_path()) {
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if home.as_deref() == Some(parent) {
+                break;
+            }
+            cur = parent.to_path_buf();
+        }
+        Self::open(cwd)
+    }
+
     /// Queue under `root`. Nothing is created until the first `create`.
     pub fn open(root: impl AsRef<Path>) -> Store {
-        Store {
-            dir: root.as_ref().join(QUEUE_DIR).join(QUESTIONS_DIR),
-        }
+        let root = root.as_ref().to_path_buf();
+        let dir = root.join(QUEUE_DIR).join(QUESTIONS_DIR);
+        Store { root, dir }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn dir(&self) -> &Path {
@@ -83,32 +153,97 @@ impl Store {
     pub fn create(&self, new: NewQuestion) -> Result<Question, StoreError> {
         new.validate().map_err(StoreError::Invalid)?;
         fs::create_dir_all(&self.dir)?;
-        let (id, _reservation) = self.reserve_id()?;
-        let question = Question::new(id, new, now());
-        self.write_atomic(&question)?;
+        let (id, reservation) = self.reserve_id()?;
+        drop(reservation);
+        let question = Question::new(id.clone(), new, now());
+        if let Err(e) = self.write_atomic(&question) {
+            let _ = fs::remove_file(self.path_for(&id));
+            return Err(e);
+        }
         Ok(question)
     }
 
     /// All questions, oldest first. Unreadable files come back as `Err` so a
     /// caller can show them instead of failing the whole listing.
     pub fn list(&self) -> io::Result<Vec<Loaded>> {
+        self.list_cached(&mut ListCache::default())
+    }
+
+    /// Like `list`, skipping disk reads and JSON parsing for unchanged files.
+    pub fn list_cached(&self, cache: &mut ListCache) -> io::Result<Vec<Loaded>> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                cache.entries.clear();
+                return Ok(Vec::new());
+            }
             Err(e) => return Err(e),
         };
-        let mut files: Vec<(u64, PathBuf)> = Vec::new();
+        let mut files: Vec<(u64, PathBuf, Option<FileStamp>)> = Vec::new();
         for entry in entries {
             let entry = entry?;
             if let Some(n) = parse_id(&entry.file_name().to_string_lossy()) {
-                files.push((n, entry.path()));
+                let stamp = entry.metadata().ok().map(|m| FileStamp::from_meta(&m));
+                files.push((n, entry.path(), stamp));
             }
         }
-        files.sort_by_key(|(n, _)| *n);
-        Ok(files
-            .into_iter()
-            .filter_map(|(_, path)| load(&path))
-            .collect())
+        files.sort_by_key(|(n, _, _)| *n);
+        let mut seen = HashSet::with_capacity(files.len());
+        let mut out = Vec::with_capacity(files.len());
+        for (_, path, stamp) in files {
+            seen.insert(path.clone());
+            let loaded = match stamp {
+                Some(stamp) => {
+                    if let Some((cached_stamp, cached)) = cache.entries.get(&path)
+                        && *cached_stamp == stamp
+                    {
+                        cached.clone()
+                    } else {
+                        let loaded = if stamp.len == 0 { None } else { load(&path) };
+                        cache.entries.insert(path, (stamp, loaded.clone()));
+                        loaded
+                    }
+                }
+                None => {
+                    cache.entries.remove(&path);
+                    load(&path)
+                }
+            };
+            if let Some(item) = loaded {
+                out.push(item);
+            }
+        }
+        cache.entries.retain(|path, _| seen.contains(path));
+        Ok(out)
+    }
+
+    /// Metadata fingerprint for `id`, or `NotFound` if missing/invalid.
+    pub(crate) fn stamp(&self, id: &str) -> Result<FileStamp, StoreError> {
+        if !is_valid_id(id) {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        match fs::metadata(self.path_for(id)) {
+            Ok(meta) => Ok(FileStamp::from_meta(&meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(StoreError::NotFound(id.to_string()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Deletes an unanswered question. Refuses if already answered.
+    pub fn drop_posed(&self, id: &str) -> Result<(), StoreError> {
+        let question = self.get(id)?;
+        if question.status == Status::Answered {
+            return Err(StoreError::AlreadyAnswered(id.to_string()));
+        }
+        match fs::remove_file(self.path_for(id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(StoreError::NotFound(id.to_string()))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn get(&self, id: &str) -> Result<Question, StoreError> {
@@ -242,6 +377,10 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +500,79 @@ mod tests {
             store.get("../etc/passwd"),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn discover_walks_up_to_nearest_queue_and_stops_before_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = canonical(tmp.path());
+        let project = home.join("work/project");
+        let nested = project.join("sub/deep");
+        let sibling = home.join("work/other");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        // ~/.quey/questions should not hijack unrelated projects below $HOME.
+        fs::create_dir_all(home.join(".quey/questions")).unwrap();
+        Store::open(&project).create(new_question("a")).unwrap();
+
+        assert_eq!(Store::discover(&nested, Some(&home)).root(), project);
+        assert_eq!(Store::discover(&sibling, Some(&home)).root(), sibling);
+        assert_eq!(Store::discover(&home, Some(&home)).root(), home);
+    }
+
+    #[test]
+    fn drop_deletes_posed_and_refuses_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let q1 = store.create(new_question("a")).unwrap();
+        let q2 = store.create(new_question("b")).unwrap();
+        store
+            .answer(
+                &q2.id,
+                Answer::Choice {
+                    index: 0,
+                    label: "b".into(),
+                },
+            )
+            .unwrap();
+
+        store.drop_posed(&q1.id).unwrap();
+        assert!(matches!(store.get(&q1.id), Err(StoreError::NotFound(_))));
+        assert!(matches!(
+            store.drop_posed(&q2.id),
+            Err(StoreError::AlreadyAnswered(_))
+        ));
+        assert!(matches!(
+            store.drop_posed("q9999"),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn list_cached_tracks_answers_additions_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let mut cache = ListCache::default();
+        assert!(store.list_cached(&mut cache).unwrap().is_empty());
+
+        let q1 = store.create(new_question("a")).unwrap();
+        let q2 = store.create(new_question("b")).unwrap();
+        let first = store.list_cached(&mut cache).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Answering q1 updates its file atomically; cache must see the change.
+        store
+            .answer(&q1.id, Answer::FreeText { text: "ok".into() })
+            .unwrap();
+        let after_answer = store.list_cached(&mut cache).unwrap();
+        assert_eq!(after_answer[0].as_ref().unwrap().status, Status::Answered);
+        assert_eq!(after_answer[1].as_ref().unwrap().status, Status::Posed);
+
+        // Dropping q2 removes it and evicts its cache entry.
+        store.drop_posed(&q2.id).unwrap();
+        let after_drop = store.list_cached(&mut cache).unwrap();
+        assert_eq!(after_drop.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
     }
 }
