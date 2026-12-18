@@ -204,22 +204,27 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let question_text = wrapped(&question.question).bold();
     let total_q_lines = question_text.line_count(inner.width).max(1);
+    // The options get room for the tallest one, up to two thirds of the pane.
+    // The question and context scroll, so they share what is left.
+    let options = option_items(&question, inner.width);
+    let tallest = options.iter().map(Text::height).max().unwrap_or(0) + 2;
+    let reserved = tallest.min(usize::from(inner.height) * 2 / 3) as u16;
+    let spare = inner.height - reserved;
     let question_height = (total_q_lines.min(usize::from(u16::MAX)) as u16)
-        .min(inner.height.saturating_sub(8))
+        .min(if app.show_context { spare / 2 } else { spare })
         .max(1);
     let context_text = wrapped(&question.context).dim();
     let total_ctx_lines = context_text.line_count(inner.width.saturating_sub(2));
     let context_height = if app.show_context {
         (total_ctx_lines.min(usize::from(u16::MAX)) as u16 + 2)
-            .min(inner.height / 2)
+            .min(spare.saturating_sub(question_height))
             .max(3)
     } else {
         0
     };
-    let options = option_items(&question, inner.width);
     let answer_height = match &question.answer {
         Some(Answer::FreeText { text }) => {
-            let options_height = options.iter().map(ListItem::height).sum::<usize>() + 2;
+            let options_height = options.iter().map(Text::height).sum::<usize>() + 2;
             let occupied =
                 usize::from(question_height) + usize::from(context_height) + options_height;
             let available = usize::from(inner.height).saturating_sub(occupied);
@@ -293,6 +298,11 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
             answer_area,
         );
     }
+    let rows = usize::from(options_area.height.saturating_sub(2));
+    let options = options
+        .into_iter()
+        .map(|option| fit(option, rows, &question.id))
+        .collect();
     draw_options(frame, app, question.is_answered(), options, options_area);
 }
 
@@ -308,9 +318,20 @@ fn answer_may_overflow(text: &str, area: Rect) -> bool {
     })
 }
 
-fn option_items(question: &Question, width: u16) -> Vec<ListItem<'_>> {
+/// A `List` draws nothing for an item taller than its area, so a taller option
+/// is cut and says where the rest is.
+fn fit<'a>(mut option: Text<'a>, rows: usize, id: &str) -> ListItem<'a> {
+    if option.height() > rows {
+        option.lines.truncate(rows.saturating_sub(1));
+        let rest = format!("   cut: quey get {id} shows all");
+        option.lines.push(Line::from(rest.yellow()));
+    }
+    ListItem::new(option)
+}
+
+fn option_items(question: &Question, width: u16) -> Vec<Text<'_>> {
     let text_width = width.saturating_sub(9) as usize;
-    let mut items: Vec<ListItem> = question
+    let mut items: Vec<Text> = question
         .options
         .iter()
         .enumerate()
@@ -326,16 +347,16 @@ fn option_items(question: &Question, width: u16) -> Vec<ListItem<'_>> {
                 push_bullet(&mut lines, "-", con, text_width, |s| s.red());
             }
             lines.push(Line::raw(""));
-            ListItem::new(Text::from(lines))
+            Text::from(lines)
         })
         .collect();
-    items.push(ListItem::new(Text::from(vec![
+    items.push(Text::from(vec![
         Line::from(vec![
             format!("{}. ", question.options.len() + 1).bold(),
             "Free text".bold(),
         ]),
         Line::from(vec![Span::raw("   "), "type your own answer".dim()]),
-    ])));
+    ]));
     items
 }
 
@@ -816,5 +837,44 @@ mod tests {
             after.contains("ctx line 29"),
             "context did not scroll:\n{after}"
         );
+    }
+
+    #[test]
+    fn the_selected_option_is_drawn_however_long_the_rest_is() {
+        use crate::model::{ChoiceOption, NewQuestion};
+
+        for (question_lines, bullet_words) in [(2, 12), (40, 12), (2, 120), (40, 120)] {
+            let bullet = "word ".repeat(bullet_words);
+            let option = |label: &str| ChoiceOption {
+                label: label.into(),
+                pros: vec![bullet.clone(), bullet.clone()],
+                cons: vec![bullet.clone(), bullet.clone()],
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open(dir.path());
+            store
+                .create(NewQuestion {
+                    context: "context\n".repeat(30),
+                    question: "question\n".repeat(question_lines),
+                    options: vec![option("First"), option("Second")],
+                })
+                .unwrap();
+            let mut app = super::App::new(store);
+            app.toggle_focus();
+            for context in [false, true] {
+                app.show_context = context;
+                for (selected, label) in ["1. First", "2. Second", "3. Free text"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    app.option_selected = selected;
+                    let screen = screen_rows(&mut app, 80, 24).join("\n");
+                    let case = format!("{question_lines} {bullet_words} {context}:\n{screen}");
+                    assert!(screen.contains(label), "{case}");
+                    let cut = bullet_words == 120 && selected < 2;
+                    assert!(!cut || screen.contains("cut: quey get q0001"), "{case}");
+                }
+            }
+        }
     }
 }
