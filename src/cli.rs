@@ -11,9 +11,9 @@ use clap::{Parser, Subcommand};
 
 use crate::model::{NewQuestion, Question, Status};
 use crate::sessions::usage;
-use crate::store::{FileStamp, Store, StoreError};
+use crate::store::{Store, StoreError};
 
-/// How often `quey wait` checks file metadata for changes.
+/// How often `quey wait` rereads the questions.
 const WAIT_POLL: Duration = Duration::from_millis(250);
 
 /// The read-only guide printed by `quey instructions`.
@@ -174,63 +174,37 @@ fn wait(
 ) -> Result<(), Failure> {
     let store = Store::resolve(dir)?;
     let deadline = timeout.map(|secs| Instant::now() + Duration::from_secs(secs));
-    let mut watched: Vec<(String, FileStamp, Question)> = Vec::with_capacity(ids.len());
-    for id in ids {
-        let stamp = store
-            .stamp(id)
-            .map_err(|e| Failure::new(1, e.to_string()))?;
-        let question = store.get(id).map_err(|e| Failure::new(1, e.to_string()))?;
-        watched.push((id.clone(), stamp, question));
-    }
-
     loop {
+        let questions = ids
+            .iter()
+            .map(|id| store.get(id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Failure::new(1, e.to_string()))?;
         if any {
-            if let Some((_, _, question)) = watched.iter().find(|(_, _, q)| q.is_answered()) {
+            if let Some(question) = questions.iter().find(|q| q.is_answered()) {
                 println!("{}", serde_json::to_string_pretty(question)?);
                 return Ok(());
             }
-        } else if watched.iter().all(|(_, _, q)| q.is_answered()) {
-            if watched.len() == 1 {
-                println!("{}", serde_json::to_string_pretty(&watched[0].2)?);
-            } else {
-                let answers: Vec<&Question> = watched.iter().map(|(_, _, q)| q).collect();
-                println!("{}", serde_json::to_string_pretty(&answers)?);
+        } else if questions.iter().all(Question::is_answered) {
+            match questions.as_slice() {
+                [question] => println!("{}", serde_json::to_string_pretty(question)?),
+                all => println!("{}", serde_json::to_string_pretty(all)?),
             }
             return Ok(());
         }
-
-        let sleep_for = match deadline {
-            Some(at) => {
-                let now = Instant::now();
-                if now >= at {
-                    let pending: Vec<&str> = watched
-                        .iter()
-                        .filter(|(_, _, q)| !q.is_answered())
-                        .map(|(id, _, _)| id.as_str())
-                        .collect();
-                    return Err(Failure::new(
-                        3,
-                        format!("timed out waiting for {}", pending.join(", ")),
-                    ));
-                }
-                (at - now).min(WAIT_POLL)
-            }
-            None => WAIT_POLL,
-        };
-        thread::sleep(sleep_for);
-
-        for (id, stamp, question) in &mut watched {
-            if question.is_answered() {
-                continue;
-            }
-            let current = store
-                .stamp(id)
-                .map_err(|e| Failure::new(1, e.to_string()))?;
-            if current != *stamp {
-                *question = store.get(id).map_err(|e| Failure::new(1, e.to_string()))?;
-                *stamp = current;
-            }
+        let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            let pending: Vec<&str> = questions
+                .iter()
+                .filter(|q| !q.is_answered())
+                .map(|q| q.id.as_str())
+                .collect();
+            return Err(Failure::new(
+                3,
+                format!("timed out waiting for {}", pending.join(", ")),
+            ));
         }
+        thread::sleep(left.map_or(WAIT_POLL, |left| left.min(WAIT_POLL)));
     }
 }
 

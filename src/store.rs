@@ -4,12 +4,10 @@
 //! over the reservation. The TUI answers by rewriting the file the same way.
 //! Readers skip zero-length files (a reservation or a dropped question).
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use crate::model::{Answer, NewQuestion, Question, Status};
 
@@ -59,32 +57,6 @@ pub struct LoadError {
 }
 
 pub type Loaded = Result<Question, LoadError>;
-
-/// Metadata fingerprint used to skip re-reading unchanged question files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl FileStamp {
-    pub(crate) fn from_meta(meta: &fs::Metadata) -> Self {
-        FileStamp {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-            #[cfg(unix)]
-            ino: std::os::unix::fs::MetadataExt::ino(meta),
-        }
-    }
-}
-
-/// Reuses parsed questions across scans when file metadata has not changed.
-#[derive(Default)]
-pub struct ListCache {
-    entries: HashMap<PathBuf, (FileStamp, Option<Loaded>)>,
-}
 
 pub struct Store {
     root: PathBuf,
@@ -169,69 +141,23 @@ impl Store {
     /// All questions, oldest first. Unreadable files come back as `Err` so a
     /// caller can show them instead of failing the whole listing.
     pub fn list(&self) -> io::Result<Vec<Loaded>> {
-        self.list_cached(&mut ListCache::default())
-    }
-
-    /// Like `list`, skipping disk reads and JSON parsing for unchanged files.
-    pub fn list_cached(&self, cache: &mut ListCache) -> io::Result<Vec<Loaded>> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                cache.entries.clear();
-                return Ok(Vec::new());
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut files: Vec<(u64, PathBuf, Option<FileStamp>)> = Vec::new();
+        let mut files: Vec<(u64, PathBuf)> = Vec::new();
         for entry in entries {
             let entry = entry?;
             if let Some(n) = parse_id(&entry.file_name().to_string_lossy()) {
-                let stamp = entry.metadata().ok().map(|m| FileStamp::from_meta(&m));
-                files.push((n, entry.path(), stamp));
+                files.push((n, entry.path()));
             }
         }
-        files.sort_by_key(|(n, _, _)| *n);
-        let mut seen = HashSet::with_capacity(files.len());
-        let mut out = Vec::with_capacity(files.len());
-        for (_, path, stamp) in files {
-            seen.insert(path.clone());
-            let loaded = match stamp {
-                Some(stamp) => {
-                    if let Some((cached_stamp, cached)) = cache.entries.get(&path)
-                        && *cached_stamp == stamp
-                    {
-                        cached.clone()
-                    } else {
-                        let loaded = if stamp.len == 0 { None } else { load(&path) };
-                        cache.entries.insert(path, (stamp, loaded.clone()));
-                        loaded
-                    }
-                }
-                None => {
-                    cache.entries.remove(&path);
-                    load(&path)
-                }
-            };
-            if let Some(item) = loaded {
-                out.push(item);
-            }
-        }
-        cache.entries.retain(|path, _| seen.contains(path));
-        Ok(out)
-    }
-
-    /// Metadata fingerprint for `id`, or `NotFound` if missing/invalid.
-    pub(crate) fn stamp(&self, id: &str) -> Result<FileStamp, StoreError> {
-        if !is_valid_id(id) {
-            return Err(StoreError::NotFound(id.to_string()));
-        }
-        match fs::metadata(self.path_for(id)) {
-            Ok(meta) => Ok(FileStamp::from_meta(&meta)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Err(StoreError::NotFound(id.to_string()))
-            }
-            Err(e) => Err(e.into()),
-        }
+        files.sort_by_key(|(n, _)| *n);
+        Ok(files
+            .into_iter()
+            .filter_map(|(_, path)| load(&path))
+            .collect())
     }
 
     /// Empties an unanswered question's file, so its id is never used again.
@@ -548,31 +474,11 @@ mod tests {
             store.drop_posed("q9999"),
             Err(StoreError::NotFound(_))
         ));
-    }
-
-    #[test]
-    fn list_cached_tracks_answers_additions_and_deletions() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path());
-        let mut cache = ListCache::default();
-        assert!(store.list_cached(&mut cache).unwrap().is_empty());
-
-        let q1 = store.create(new_question("a")).unwrap();
-        let q2 = store.create(new_question("b")).unwrap();
-        let first = store.list_cached(&mut cache).unwrap();
-        assert_eq!(first.len(), 2);
-        assert_eq!(cache.entries.len(), 2);
-
-        // Answering q1 updates its file atomically; cache must see the change.
+        // A dropped question is gone, but its id is never handed out again.
         store
-            .answer(&q1.id, Answer::FreeText { text: "ok".into() })
+            .drop_posed(&store.create(new_question("c")).unwrap().id)
             .unwrap();
-        let after_answer = store.list_cached(&mut cache).unwrap();
-        assert_eq!(after_answer[0].as_ref().unwrap().status, Status::Answered);
-        assert_eq!(after_answer[1].as_ref().unwrap().status, Status::Posed);
-
-        store.drop_posed(&q2.id).unwrap();
-        assert_eq!(store.list_cached(&mut cache).unwrap().len(), 1);
-        assert_eq!(store.create(new_question("c")).unwrap().id, "q0003");
+        assert_eq!(store.create(new_question("d")).unwrap().id, "q0004");
+        assert_eq!(store.list().unwrap().len(), 2);
     }
 }

@@ -7,7 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::{Answer, Question};
 use crate::sessions::Session;
-use crate::store::{ListCache, Loaded, Store};
+use crate::store::{Loaded, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -58,7 +58,6 @@ pub enum Mode {
 
 pub struct App {
     store: Store,
-    list_cache: ListCache,
     /// Questions matching the filter, oldest first, plus unreadable files.
     pub items: Vec<Loaded>,
     /// Index into `items`.
@@ -96,7 +95,6 @@ impl App {
     pub fn new(store: Store) -> App {
         let mut app = App {
             store,
-            list_cache: ListCache::default(),
             items: Vec::new(),
             selected: 0,
             option_selected: 0,
@@ -134,7 +132,7 @@ impl App {
         }
         let current_id = self.current_id();
         let filter = self.filter;
-        match self.store.list_cached(&mut self.list_cache) {
+        match self.store.list() {
             Ok(all) => {
                 self.items = all
                     .into_iter()
