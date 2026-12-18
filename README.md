@@ -46,7 +46,7 @@ In the free-text editor: `Left` / `Right` move the cursor, `Home` / `Ctrl+A` and
 
 The pane under the question list shows the Claude Code, Codex CLI and Antigravity CLI sessions whose working folder is this project or below it. Each row has the agent, its state (working, idle, or waiting on you), the subscription % the session last reported, and its name. The pane refreshes every two seconds.
 
-Codex writes its usage to its own session files, so its % needs no setup. Codex threads run from a desktop app or an IDE extension are not listed.
+Codex writes its usage to its own session files, so its % needs no setup. Codex threads run from a desktop app or an IDE extension are not listed. A Codex row never shows waiting: one that says working may be waiting on you.
 
 ### Claude usage %
 

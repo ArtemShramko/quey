@@ -27,7 +27,9 @@ yourself.
 
 `quey` walks up from the working directory to the nearest existing
 `.quey/questions/` (stopping before `$HOME`) and falls back to the current
-directory. Pass `-C <dir>` or set `QUEY_DIR` when targeting another root.
+directory. Post the first question from the project root; later commands find
+that queue from any subfolder. Pass `-C <dir>` or set `QUEY_DIR` when targeting
+another root.
 
 ## Rules
 

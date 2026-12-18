@@ -5,12 +5,12 @@ description: Hand a decision to the human without stopping work. Post the questi
 
 # quey
 
-The human answers in a terminal UI (`quey`) whenever they like. You never wait on them and never edit the queue files.
+The human answers in a terminal UI (`quey`) whenever they like. You never edit the queue files.
 
 ## Rules
 
 - One decision per question. Never bundle several choices into one.
-- `quey` walks up to the nearest existing `.quey/questions/` (stopping before `$HOME`); pass `-C <dir>` or set `QUEY_DIR` to target a specific root.
+- `quey` walks up to the nearest existing `.quey/questions/` (stopping before `$HOME`). Post the first question from the project root; later commands find that queue from any subfolder. Pass `-C <dir>` or set `QUEY_DIR` to target a specific root.
 - Every option needs `label`, `pros` and `cons`, each list with at least one item. Pros and cons are what the human decides on, so they must be specific to this choice.
 - `context` is for you and other agents: why you ask, what you ruled out, what each outcome changes. The human sees it only on request.
 - Free text is always available to the human. Do not add an "Other" option.
