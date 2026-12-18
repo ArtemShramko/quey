@@ -29,6 +29,7 @@ fn run_in_home(
         .current_dir(dir)
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env_remove("QUEY_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
