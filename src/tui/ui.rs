@@ -246,7 +246,7 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         .min(usize::from(u16::MAX)) as u16;
     app.question_scroll = app.question_scroll.min(max_scroll);
     let block = if max_scroll > 0 {
-        let hint = format!(" J/K +{} (v pager) ", max_scroll - app.question_scroll);
+        let hint = format!(" J/K +{} ", max_scroll - app.question_scroll);
         base_block.title(Line::from(hint).dim().right_aligned())
     } else {
         base_block
@@ -412,10 +412,10 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             "Enter save   Ctrl+J newline   Left/Right move   Ctrl+W/U edit   Esc cancel"
         }
         (Mode::Browse, Focus::Questions) => {
-            "j/k move   Enter open   Tab options   PgUp/PgDn sessions   J/K g/G scroll   v pager   f filter   c context   r reload   q quit"
+            "j/k move   Enter open   Tab options   PgUp/PgDn sessions   J/K g/G scroll   f filter   c context   r reload   q quit"
         }
         (Mode::Browse, Focus::Options) => {
-            "j/k move   Enter answer   Esc back   Tab questions   PgUp/PgDn sessions   v pager   c context   q quit"
+            "j/k move   Enter answer   Esc back   Tab questions   PgUp/PgDn sessions   c context   q quit"
         }
         (Mode::Browse, Focus::Sessions) => {
             "PgUp/PgDn move   Enter bring to front   j/k or Tab back   q quit"
@@ -821,7 +821,7 @@ mod tests {
         let full = rows.join("\n");
         assert!(full.contains("FINAL_MARKER"), "tail not reachable:\n{full}");
         assert!(
-            rows[0].contains("v pager"),
+            rows[0].contains("J/K +"),
             "scroll hint on border:\n{}",
             rows[0]
         );

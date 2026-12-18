@@ -3,16 +3,13 @@
 mod app;
 mod ui;
 
-use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::model::{Answer, Question};
 use crate::sessions::Watcher;
 use crate::store::Store;
 use app::{App, Focus, Mode};
@@ -80,12 +77,6 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         if event::poll(timeout)? {
             handle_event(app, event::read()?);
         }
-        if std::mem::take(&mut app.pending_view)
-            && let Some(question) = app.current_question().cloned()
-        {
-            app.status_line = open_in_pager(terminal, &question).err();
-            last_scan = Instant::now();
-        }
         if let Some(pid) = app.pending_jump.take()
             && let Some(watcher) = &watcher
         {
@@ -103,71 +94,6 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn open_in_pager(terminal: &mut DefaultTerminal, question: &Question) -> Result<(), String> {
-    let text = format_for_pager(question);
-    let _ = set_bracketed_paste(false);
-    ratatui::restore();
-    let outcome = run_pager(&text);
-    *terminal = ratatui::init();
-    let _ = set_bracketed_paste(true);
-    let _ = terminal.clear();
-    outcome
-}
-
-fn run_pager(text: &str) -> Result<(), String> {
-    let pager = std::env::var("PAGER")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "less".to_string());
-    let mut parts = pager.split_whitespace();
-    let program = parts.next().unwrap_or("less");
-    let mut child = Command::new(program)
-        .args(parts)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start pager '{program}': {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // The user may quit the pager before it reads all input.
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    let _ = child.wait();
-    Ok(())
-}
-
-pub(crate) fn format_for_pager(q: &Question) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{}  ({})  {}", q.id, q.status.as_str(), q.created_at);
-    let _ = writeln!(out, "{}", "=".repeat(60));
-    let _ = writeln!(out, "\n{}\n", q.question);
-    let _ = writeln!(out, "--- Context ---\n{}\n", q.context);
-    if !q.options.is_empty() {
-        let _ = writeln!(out, "--- Options ---");
-        for (i, opt) in q.options.iter().enumerate() {
-            let _ = writeln!(out, "{}. {}", i + 1, opt.label);
-            for pro in &opt.pros {
-                let _ = writeln!(out, "   + {pro}");
-            }
-            for con in &opt.cons {
-                let _ = writeln!(out, "   - {con}");
-            }
-        }
-        let _ = writeln!(out);
-    }
-    if let Some(answer) = &q.answer {
-        let when = q.answered_at.as_deref().unwrap_or("");
-        let _ = writeln!(out, "--- Answer ({when}) ---");
-        match answer {
-            Answer::Choice { index, label } => {
-                let _ = writeln!(out, "Option {}: {label}", index + 1);
-            }
-            Answer::FreeText { text } => {
-                let _ = writeln!(out, "{text}");
-            }
-        }
-    }
-    out
 }
 
 fn handle_event(app: &mut App, event: Event) {
@@ -224,7 +150,6 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('G') => app.scroll_question_to(u16::MAX),
         KeyCode::Char('[') => app.scroll_context(-3),
         KeyCode::Char(']') => app.scroll_context(3),
-        KeyCode::Char('v') => app.request_view(),
         KeyCode::Enter => app.activate(),
         KeyCode::Esc if app.focus == Focus::Sessions => app.leave_sessions(),
         KeyCode::Esc if app.focus == Focus::Options => app.focus = Focus::Questions,

@@ -34,7 +34,6 @@ The queue lives in `<root>/.quey/questions/`, one JSON file per question. `quey`
 | r | reload now (the list also refreshes every second) |
 | J / K, g / G | scroll a long question (5 lines, top, bottom) |
 | [ / ] | scroll a long context block |
-| v | view the full question, context, options and answer in `$PAGER` (`less`) |
 | PgUp / PgDn | select a session in the Sessions pane; press again to move |
 | Enter, on a session | bring that session's terminal to the front |
 | j / k, arrows, Tab, Esc, on a session | back to where you were |

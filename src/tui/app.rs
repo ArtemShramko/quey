@@ -86,8 +86,6 @@ pub struct App {
     pub return_focus: Focus,
     /// Pid of a session whose terminal the event loop should bring forward.
     pub pending_jump: Option<u32>,
-    /// True when the event loop should open the current question in `$PAGER`.
-    pub pending_view: bool,
     pub sessions_state: ListState,
 }
 
@@ -113,7 +111,6 @@ impl App {
             session_selected: 0,
             return_focus: Focus::Questions,
             pending_jump: None,
-            pending_view: false,
             sessions_state: ListState::default(),
         };
         app.reload();
@@ -288,12 +285,6 @@ impl App {
     pub fn scroll_context(&mut self, delta: i32) {
         if self.show_context {
             self.context_scroll = shift_u16(self.context_scroll, delta);
-        }
-    }
-
-    pub fn request_view(&mut self) {
-        if self.current_question().is_some() {
-            self.pending_view = true;
         }
     }
 
@@ -849,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn browse_shortcuts_scroll_question_context_and_request_pager() {
+    fn browse_shortcuts_scroll_question_and_context() {
         use crate::tui::KeyCode;
 
         let (_dir, store) = store_with(1);
@@ -866,7 +857,5 @@ mod tests {
         assert_eq!(app.context_scroll, 3);
         press(&mut app, KeyCode::Char('['));
         assert_eq!(app.context_scroll, 0);
-        press(&mut app, KeyCode::Char('v'));
-        assert!(app.pending_view);
     }
 }
