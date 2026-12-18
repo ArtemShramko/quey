@@ -59,8 +59,8 @@ pub fn capture(input: &[u8], dir: &Path) -> io::Result<bool> {
         return Ok(false);
     };
     if antigravity::is_payload(&value) {
-        return match antigravity::owner_pid() {
-            Some(pid) => antigravity::capture(&value, dir, pid),
+        return match antigravity::owner() {
+            Some((pid, start_time)) => antigravity::capture(&value, dir, pid, Some(start_time)),
             None => Ok(false),
         };
     }

@@ -1,4 +1,4 @@
-//! Claude and Codex CLI sessions running in the project folder.
+//! Claude, Codex and Antigravity CLI sessions running in the project folder.
 //!
 //! `Watcher` reads the OS process table and the agents' own files. The
 //! per-agent modules take plain `Proc` data, so their tests need no live
@@ -27,7 +27,7 @@ impl Agent {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
-            Agent::Antigravity => "antigravity",
+            Agent::Antigravity => "agy",
         }
     }
 }

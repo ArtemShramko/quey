@@ -36,6 +36,28 @@ const NOT_SESSIONS: [&str; 18] = [
     "update",
     "usage",
 ];
+/// Flags that take a following argument, so their value is not mistaken for a
+/// subcommand.
+const VALUE_FLAGS: [&str; 18] = [
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "-r",
+    "--resume",
+    "--effort",
+    "--hub-port",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--model",
+    "--output-format",
+    "--print-timeout",
+    "--project",
+    "--prompt-interactive",
+    "-i",
+    "--settings",
+];
 /// File times have coarser resolution than process start times.
 const MTIME_SLACK_SECS: u64 = 2;
 /// A status line command runs under `agy`, at most a shell or two below it.
@@ -88,26 +110,43 @@ pub(crate) fn sessions(
         .collect()
 }
 
-/// `agent_state` as the pane shows it. Only words seen from a real session
-/// are mapped; any other is shown as `agy` wrote it.
+/// `agent_state` as the pane shows it. Known Antigravity states map to
+/// Working / Idle / Waiting; any other word is shown as `agy` wrote it.
 fn state(agent_state: &str) -> State {
-    State::Other(agent_state.to_string())
+    match agent_state.to_ascii_lowercase().as_str() {
+        "idle" => State::Idle,
+        "working" | "running" | "busy" | "tool_use" | "reviewing" => State::Working,
+        "waiting" | "waiting_for_user" | "tool_confirmation_pending" => State::Waiting,
+        _ => State::Other(agent_state.to_string()),
+    }
 }
 
 fn is_agy(name: &str) -> bool {
     name == "agy" || name == "agy.exe"
 }
 
+fn subcommand(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            return None;
+        }
+        if arg.starts_with('-') {
+            if !arg.contains('=') && VALUE_FLAGS.contains(&arg.as_str()) {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
 fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
     if !is_agy(&process.name) {
         return false;
     }
-    let subcommand = process
-        .args
-        .iter()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-'));
-    if subcommand.is_some_and(|arg| NOT_SESSIONS.contains(&arg.as_str())) {
+    if subcommand(&process.args).is_some_and(|arg| NOT_SESSIONS.contains(&arg)) {
         return false;
     }
     let child_of_agy = process
@@ -197,26 +236,51 @@ pub(crate) fn is_payload(value: &Value) -> bool {
 
 /// Saves the state, title and quota of one status line payload for the `agy`
 /// process `pid`. The payload also carries the account's email address, which
-/// is left out.
-pub(crate) fn capture(value: &Value, dir: &Path, pid: u32) -> io::Result<bool> {
+/// is left out. Omitted `agent_state`, `conversation_title`, and `quota`
+/// fields are preserved from the previous capture of the same process; an
+/// omitted `tool_confirmation_pending` clears the pending flag.
+pub(crate) fn capture(
+    value: &Value,
+    dir: &Path,
+    pid: u32,
+    start_time: Option<u64>,
+) -> io::Result<bool> {
+    let name = file_name(pid);
+    let existing = fs::read(dir.join(format!("{name}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|old| {
+            old.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+                && old.get("started_at").and_then(Value::as_u64) == start_time
+        });
     let mut report = json!({ "product": "antigravity", "pid": pid });
-    for key in [
-        "agent_state",
-        "tool_confirmation_pending",
-        "conversation_title",
-        "quota",
-    ] {
+    if let Some(started_at) = start_time {
+        report["started_at"] = json!(started_at);
+    }
+    for key in ["agent_state", "conversation_title", "quota"] {
         if let Some(field) = value.get(key).filter(|v| !v.is_null()) {
+            report[key] = field.clone();
+        } else if let Some(field) = existing
+            .as_ref()
+            .and_then(|old| old.get(key))
+            .filter(|v| !v.is_null())
+        {
             report[key] = field.clone();
         }
     }
-    usage::write_if_changed(dir, &file_name(pid), report)
+    if let Some(field) = value
+        .get("tool_confirmation_pending")
+        .filter(|v| !v.is_null())
+    {
+        report["tool_confirmation_pending"] = field.clone();
+    }
+    usage::write_if_changed(dir, &name, report)
 }
 
-/// The `agy` process this status line command runs under.
-pub(crate) fn owner_pid() -> Option<u32> {
+/// The `agy` process this status line command runs under: `(pid, start_time)`.
+pub(crate) fn owner() -> Option<(u32, u64)> {
     let mut system = System::new().ok()?;
-    nearest_agy(std::process::id(), |pid| {
+    let pid = nearest_agy(std::process::id(), |pid| {
         let pid = Pid::from_u32(pid);
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
@@ -228,7 +292,9 @@ pub(crate) fn owner_pid() -> Option<u32> {
             process.name().to_string_lossy().into_owned(),
             process.parent().map(Pid::as_u32),
         ))
-    })
+    })?;
+    let start_time = system.process(Pid::from_u32(pid))?.start_time();
+    Some((pid, start_time))
 }
 
 /// Walks up from `start` to the first process named `agy`. `lookup` gives a
@@ -295,7 +361,7 @@ mod tests {
 
         fn report(&self, pid: u32, payload: Value) {
             assert!(is_payload(&payload));
-            capture(&payload, &self.usage, pid).unwrap();
+            capture(&payload, &self.usage, pid, Some(self.now - 60)).unwrap();
         }
 
         fn scan(&self, procs: &[Proc]) -> Vec<Session> {
@@ -327,22 +393,39 @@ mod tests {
                 json!({ "conversation_title": "Look around" }),
             ),
         );
+        f.report(2, payload("working", json!({})));
         f.report(
             3,
-            payload("initializing", json!({ "tool_confirmation_pending": true })),
+            payload("working", json!({ "tool_confirmation_pending": true })),
         );
-        let rows = f.scan(&[f.process(1), f.process(3), f.process(5)]);
+        f.report(4, payload("idle", json!({})));
+        f.report(6, payload("tool_use", json!({})));
+        f.report(7, payload("tool_confirmation_pending", json!({})));
+        let rows = f.scan(&[
+            f.process(1),
+            f.process(2),
+            f.process(3),
+            f.process(4),
+            f.process(5),
+            f.process(6),
+            f.process(7),
+        ]);
         let states: Vec<_> = rows.iter().map(|s| (s.pid, s.state.clone())).collect();
         assert_eq!(
             states,
             vec![
                 (1, State::Other("initializing".into())),
+                (2, State::Working),
                 (3, State::Waiting),
+                (4, State::Idle),
                 (5, State::Other(String::new())),
+                (6, State::Working),
+                (7, State::Waiting),
             ]
         );
         assert_eq!(rows[0].name, "Look around");
         assert_eq!(rows[0].agent, Agent::Antigravity);
+        assert_eq!(rows[0].agent.label(), "agy");
         assert_eq!(
             rows[0].usage,
             vec![Window {
@@ -350,19 +433,69 @@ mod tests {
                 used_percent: 25.0
             }]
         );
-        assert!(rows[2].usage.is_empty());
+        assert!(rows[4].usage.is_empty());
     }
 
     #[test]
     fn the_capture_leaves_out_the_email_address() {
         let f = fixture();
+        let st = Some(f.now - 60);
         f.report(7, payload("idle", json!({})));
         let saved = fs::read_to_string(f.usage.join("agy-7.json")).unwrap();
         assert!(!saved.contains("example.com"), "{saved}");
         assert!(saved.contains("agent_state"));
         // The same report again writes nothing; a new state does.
-        assert!(!capture(&payload("idle", json!({})), &f.usage, 7).unwrap());
-        assert!(capture(&payload("working", json!({})), &f.usage, 7).unwrap());
+        assert!(!capture(&payload("idle", json!({})), &f.usage, 7, st).unwrap());
+        assert!(capture(&payload("working", json!({})), &f.usage, 7, st).unwrap());
+    }
+
+    #[test]
+    fn partial_payload_preserves_prior_fields_only_for_same_process() {
+        let f = fixture();
+        let st1 = Some(f.now - 60);
+        capture(
+            &payload(
+                "working",
+                json!({
+                    "conversation_title": "Keep me",
+                    "tool_confirmation_pending": true
+                }),
+            ),
+            &f.usage,
+            9,
+            st1,
+        )
+        .unwrap();
+        // Partial update for same process: omits quota, title, and pending flag.
+        capture(
+            &json!({ "product": "antigravity", "agent_state": "idle" }),
+            &f.usage,
+            9,
+            st1,
+        )
+        .unwrap();
+        let row = &f.scan(&[f.process(9)])[0];
+        assert_eq!(row.state, State::Idle);
+        assert_eq!(row.name, "Keep me");
+        assert_eq!(row.usage.len(), 1);
+
+        // New process reusing pid 9 with a different start_time starts clean.
+        let st2 = Some(f.now - 10);
+        capture(
+            &json!({ "product": "antigravity", "agent_state": "working" }),
+            &f.usage,
+            9,
+            st2,
+        )
+        .unwrap();
+        let newer = Proc {
+            start_time: f.now - 10,
+            ..f.process(9)
+        };
+        let row = &f.scan(&[newer])[0];
+        assert_eq!(row.state, State::Working);
+        assert_eq!(row.name, "");
+        assert!(row.usage.is_empty());
     }
 
     #[test]
@@ -423,9 +556,14 @@ mod tests {
                 ..f.process(6)
             },
             f.process(7),
+            with_args(8, &["agy", "--settings", "foo.json", "server", "run"]),
+            with_args(9, &["agy", "--model", "usage", "-c"]),
+            with_args(10, &["agy", "--model=usage", "server"]),
+            with_args(11, &["agy", "-i", "update the docs"]),
+            with_args(12, &["agy", "--", "help"]),
         ];
         let pids: Vec<_> = f.scan(&procs).iter().map(|s| s.pid).collect();
-        assert_eq!(pids, vec![3, 7]);
+        assert_eq!(pids, vec![3, 7, 9, 11, 12]);
     }
 
     #[test]
