@@ -1,10 +1,13 @@
 //! TUI state and the transitions keys trigger. No rendering here.
 
+use std::path::Path;
+
 use ratatui::widgets::ListState;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::{Answer, Question};
 use crate::sessions::Session;
-use crate::store::{Loaded, Store};
+use crate::store::{ListCache, Loaded, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -50,11 +53,12 @@ pub enum Focus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Browse,
-    FreeText { buffer: String },
+    FreeText { buffer: String, cursor: usize },
 }
 
 pub struct App {
     store: Store,
+    list_cache: ListCache,
     /// Questions matching the filter, oldest first, plus unreadable files.
     pub items: Vec<Loaded>,
     /// Index into `items`.
@@ -65,13 +69,15 @@ pub struct App {
     pub mode: Mode,
     pub filter: Filter,
     pub show_context: bool,
-    /// First visible line of a long question text (PgUp/PgDn).
+    /// First visible line of a long question text (J/K, g/G).
     pub question_scroll: u16,
+    /// First visible line of a long context block ([/]).
+    pub context_scroll: u16,
     pub status_line: Option<String>,
     pub should_quit: bool,
     pub questions_state: ListState,
     pub options_state: ListState,
-    /// Claude and Codex sessions running in this folder.
+    /// Claude, Codex and Antigravity sessions running in this folder.
     pub sessions: Vec<Session>,
     /// Why sessions cannot be looked up on this machine, if they cannot.
     pub sessions_error: Option<String>,
@@ -81,6 +87,8 @@ pub struct App {
     pub return_focus: Focus,
     /// Pid of a session whose terminal the event loop should bring forward.
     pub pending_jump: Option<u32>,
+    /// True when the event loop should open the current question in `$PAGER`.
+    pub pending_view: bool,
     pub sessions_state: ListState,
 }
 
@@ -88,6 +96,7 @@ impl App {
     pub fn new(store: Store) -> App {
         let mut app = App {
             store,
+            list_cache: ListCache::default(),
             items: Vec::new(),
             selected: 0,
             option_selected: 0,
@@ -96,6 +105,7 @@ impl App {
             filter: Filter::Posed,
             show_context: false,
             question_scroll: 0,
+            context_scroll: 0,
             status_line: None,
             should_quit: false,
             questions_state: ListState::default(),
@@ -105,17 +115,22 @@ impl App {
             session_selected: 0,
             return_focus: Focus::Questions,
             pending_jump: None,
+            pending_view: false,
             sessions_state: ListState::default(),
         };
         app.reload();
         app
     }
 
+    pub fn root(&self) -> &Path {
+        self.store.root()
+    }
+
     /// Rescans the queue, keeping the selection on the same question id.
     pub fn reload(&mut self) {
         let current_id = self.current_id();
         let filter = self.filter;
-        match self.store.list() {
+        match self.store.list_cached(&mut self.list_cache) {
             Ok(all) => {
                 self.items = all
                     .into_iter()
@@ -224,6 +239,7 @@ impl App {
                 self.selected = step(self.selected, delta, self.items.len() - 1);
                 self.option_selected = 0;
                 self.question_scroll = 0;
+                self.context_scroll = 0;
             }
             Focus::Options => {
                 let max = self.current_question().map_or(0, |q| q.options.len());
@@ -246,22 +262,36 @@ impl App {
         self.selected = 0;
         self.option_selected = 0;
         self.question_scroll = 0;
+        self.context_scroll = 0;
         self.focus = Focus::Questions;
         self.reload();
     }
 
     pub fn toggle_context(&mut self) {
         self.show_context = !self.show_context;
+        self.context_scroll = 0;
     }
 
     /// Scrolls the question text; the renderer clamps the offset to the text.
     pub fn scroll_question(&mut self, delta: i32) {
-        self.question_scroll = if delta < 0 {
-            self.question_scroll
-                .saturating_sub(delta.unsigned_abs() as u16)
-        } else {
-            self.question_scroll.saturating_add(delta as u16)
-        };
+        self.question_scroll = shift_u16(self.question_scroll, delta);
+    }
+
+    pub fn scroll_question_to(&mut self, line: u16) {
+        self.question_scroll = line;
+    }
+
+    /// Scrolls the context pane when visible; the renderer clamps the offset.
+    pub fn scroll_context(&mut self, delta: i32) {
+        if self.show_context {
+            self.context_scroll = shift_u16(self.context_scroll, delta);
+        }
+    }
+
+    pub fn request_view(&mut self) {
+        if self.current_question().is_some() {
+            self.pending_view = true;
+        }
     }
 
     /// Enter in browse mode: open the options, save an option, start free
@@ -292,6 +322,7 @@ impl App {
                 } else {
                     self.mode = Mode::FreeText {
                         buffer: String::new(),
+                        cursor: 0,
                     };
                 }
             }
@@ -314,7 +345,7 @@ impl App {
     }
 
     pub fn submit_free_text(&mut self) {
-        let Mode::FreeText { buffer } = &self.mode else {
+        let Mode::FreeText { buffer, .. } = &self.mode else {
             return;
         };
         let text = buffer.trim().to_string();
@@ -331,16 +362,133 @@ impl App {
     }
 
     pub fn input_char(&mut self, c: char) {
-        if let Mode::FreeText { buffer } = &mut self.mode {
-            buffer.push(c);
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            buffer.insert(pos, c);
+            *cursor = pos + c.len_utf8();
+        }
+    }
+
+    pub fn input_str(&mut self, text: &str) {
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            buffer.insert_str(pos, text);
+            *cursor = pos + text.len();
         }
     }
 
     pub fn input_backspace(&mut self) {
-        if let Mode::FreeText { buffer } = &mut self.mode {
-            buffer.pop();
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            if let Some(prev) = prev_grapheme(buffer, pos) {
+                buffer.drain(prev..pos);
+                *cursor = prev;
+            }
         }
     }
+
+    pub fn input_delete(&mut self) {
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            if let Some(next) = next_grapheme(buffer, pos) {
+                buffer.drain(pos..next);
+            }
+        }
+    }
+
+    pub fn input_left(&mut self) {
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            if let Some(prev) = prev_grapheme(buffer, pos) {
+                *cursor = prev;
+            }
+        }
+    }
+
+    pub fn input_right(&mut self) {
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            if let Some(next) = next_grapheme(buffer, pos) {
+                *cursor = next;
+            }
+        }
+    }
+
+    pub fn input_line_start(&mut self) {
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            *cursor = line_start(buffer, pos);
+        }
+    }
+
+    pub fn input_line_end(&mut self) {
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            *cursor = buffer[pos..].find('\n').map_or(buffer.len(), |i| pos + i);
+        }
+    }
+
+    pub fn input_delete_word(&mut self) {
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            if pos == 0 {
+                return;
+            }
+            let start = line_start(buffer, pos);
+            if pos == start {
+                // At the start of a line after '\n': remove the newline.
+                buffer.drain(pos - 1..pos);
+                *cursor = pos - 1;
+                return;
+            }
+            let prefix = &buffer[start..pos];
+            let trimmed = prefix.trim_end_matches(|c: char| c.is_whitespace());
+            let word_start = trimmed
+                .rfind(|c: char| c.is_whitespace())
+                .map_or(start, |i| {
+                    start + i + trimmed[i..].chars().next().map_or(1, char::len_utf8)
+                });
+            buffer.drain(word_start..pos);
+            *cursor = word_start;
+        }
+    }
+
+    pub fn input_kill_line(&mut self) {
+        if let Mode::FreeText { buffer, cursor } = &mut self.mode {
+            let pos = (*cursor).min(buffer.len());
+            let start = line_start(buffer, pos);
+            if start < pos {
+                buffer.drain(start..pos);
+                *cursor = start;
+            }
+        }
+    }
+}
+
+fn shift_u16(value: u16, delta: i32) -> u16 {
+    if delta < 0 {
+        value.saturating_sub(delta.unsigned_abs() as u16)
+    } else {
+        value.saturating_add(delta as u16)
+    }
+}
+
+fn line_start(buffer: &str, cursor: usize) -> usize {
+    buffer[..cursor].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn prev_grapheme(buffer: &str, cursor: usize) -> Option<usize> {
+    buffer[..cursor]
+        .grapheme_indices(true)
+        .next_back()
+        .map(|(idx, _)| idx)
+}
+
+fn next_grapheme(buffer: &str, cursor: usize) -> Option<usize> {
+    buffer[cursor..]
+        .graphemes(true)
+        .next()
+        .map(|g| cursor + g.len())
 }
 
 fn step(current: usize, delta: i32, max: usize) -> usize {
@@ -624,5 +772,74 @@ mod tests {
         app.reload();
         assert_eq!(app.items.len(), 2);
         assert_eq!(app.current_id().as_deref(), Some("q0003"));
+    }
+
+    #[test]
+    fn free_text_editor_supports_cursor_editing_and_newlines() {
+        use crate::tui::{Event, KeyCode, KeyEvent, KeyModifiers, handle_event};
+
+        let (dir, store) = store_with(1);
+        let mut app = App::new(store);
+        app.activate();
+        app.move_selection(2);
+        app.activate(); // start FreeText
+
+        for c in "hello wrld".chars() {
+            app.input_char(c);
+        }
+        // Move left 3 ("rld") and insert 'o'.
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Left);
+        }
+        app.input_char('o');
+        // End, add space + wrong word, Ctrl+W removes it.
+        press(&mut app, KeyCode::End);
+        for c in " oops".chars() {
+            app.input_char(c);
+        }
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+        );
+        // Ctrl+J inserts a newline, then type second line and fix via Home + Delete.
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+        );
+        for c in "xsecond".chars() {
+            app.input_char(c);
+        }
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Delete);
+        // Submit!
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            Store::open(dir.path()).get("q0001").unwrap().answer,
+            Some(Answer::FreeText {
+                text: "hello world \nsecond".into()
+            })
+        );
+    }
+
+    #[test]
+    fn browse_shortcuts_scroll_question_context_and_request_pager() {
+        use crate::tui::KeyCode;
+
+        let (_dir, store) = store_with(1);
+        let mut app = App::new(store);
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.question_scroll, u16::MAX);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.question_scroll, 0);
+        // Context scroll only applies while context is visible.
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.context_scroll, 0);
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.context_scroll, 3);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.context_scroll, 0);
+        press(&mut app, KeyCode::Char('v'));
+        assert!(app.pending_view);
     }
 }

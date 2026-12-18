@@ -3,6 +3,8 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use quey::model::Answer;
 use quey::store::Store;
@@ -226,13 +228,33 @@ fn statusline_stays_silent_on_input_it_cannot_use() {
 }
 
 #[test]
-fn statusline_ignores_an_antigravity_payload_outside_an_agy_process() {
+fn statusline_handles_an_antigravity_payload_based_on_parent_process() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let input = r#"{"product":"antigravity","cwd":"/p","session_id":"","agent_state":"initializing","email":"someone@example.com","quota":{"gemini-weekly":{"remaining_fraction":1,"reset_time":"2099-01-01T00:00:00Z"}}}"#;
     let (code, out, err) = run_in_home(dir.path(), home.path(), &["statusline"], Some(input));
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
-    assert!(!home.path().join(".quey").exists());
+    if std::env::var_os("ANTIGRAVITY_AGENT").is_some() {
+        // Running inside an `agy` session: the binary finds its `agy` ancestor
+        // and captures the payload without the email address.
+        let usage_dir = home.path().join(".quey/usage");
+        let entries: Vec<_> = std::fs::read_dir(&usage_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let name = entries[0].file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            name.starts_with("agy-") && name.ends_with(".json"),
+            "{name}"
+        );
+        let saved = std::fs::read_to_string(entries[0].path()).unwrap();
+        assert!(!saved.contains("example.com"), "{saved}");
+        assert_eq!(json(&saved)["agent_state"], "initializing");
+    } else {
+        assert!(!home.path().join(".quey").exists());
+    }
 }
 
 #[cfg(unix)]
@@ -249,4 +271,139 @@ fn statusline_runs_the_users_own_command_on_the_same_input() {
     let missing = ["statusline", "--", "/no/such/command"];
     let (code, out, _) = run_in_home(dir.path(), home.path(), &missing, Some(STATUS_INPUT));
     assert_eq!((code, out.as_str()), (0, ""));
+}
+
+#[test]
+fn ask_missing_file_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(dir.path(), &["ask", "does-not-exist.json"], None);
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert!(err.contains("does-not-exist.json"), "{err}");
+}
+
+#[test]
+fn drop_removes_posed_and_refuses_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path(), &["ask"], Some(NO_OPTIONS));
+    run(dir.path(), &["ask"], Some(WITH_OPTIONS));
+    Store::open(dir.path())
+        .answer(
+            "q0002",
+            Answer::FreeText {
+                text: "keep".into(),
+            },
+        )
+        .unwrap();
+
+    let (code, out, err) = run(dir.path(), &["drop", "q0001"], None);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(json(&out)["id"], "q0001");
+    assert_eq!(json(&out)["status"], "dropped");
+
+    let (code, _, _) = run(dir.path(), &["get", "q0001"], None);
+    assert_eq!(code, 1);
+
+    let (code, out, err) = run(dir.path(), &["drop", "q0002"], None);
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert!(err.contains("already answered"), "{err}");
+}
+
+#[test]
+fn wait_blocks_until_answered_supports_any_multi_and_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path(), &["ask"], Some(NO_OPTIONS));
+    run(dir.path(), &["ask"], Some(WITH_OPTIONS));
+
+    // Timeout while unanswered exits 3.
+    let (code, out, err) = run(dir.path(), &["wait", "q0001", "--timeout", "0"], None);
+    assert_eq!(code, 3);
+    assert!(out.is_empty());
+    assert!(err.contains("q0001"), "{err}");
+
+    // Unknown id exits 1 immediately.
+    let (code, _, _) = run(dir.path(), &["wait", "q0999"], None);
+    assert_eq!(code, 1);
+
+    // Answer q0002 from a background thread while `wait --any q0001 q0002` blocks.
+    let root = dir.path().to_path_buf();
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        Store::open(&root)
+            .answer(
+                "q0002",
+                Answer::FreeText {
+                    text: "first".into(),
+                },
+            )
+            .unwrap();
+    });
+    let (code, out, err) = run(
+        dir.path(),
+        &["wait", "--any", "--timeout", "5", "q0001", "q0002"],
+        None,
+    );
+    handle.join().unwrap();
+    assert_eq!(code, 0, "{err}");
+    let q = json(&out);
+    assert_eq!(q["id"], "q0002");
+    assert_eq!(q["answer"]["text"], "first");
+
+    // Answer q0001 and wait for both: returns a JSON array in requested order.
+    Store::open(dir.path())
+        .answer(
+            "q0001",
+            Answer::FreeText {
+                text: "second".into(),
+            },
+        )
+        .unwrap();
+    let (code, out, err) = run(dir.path(), &["wait", "q0001", "q0002"], None);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(ids(&json(&out)), ["q0001", "q0002"]);
+}
+
+#[test]
+fn queue_root_discovers_ancestor_and_respects_flag_and_env() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("project");
+    let nested = project.join("packages/sub");
+    let other = home.path().join("other");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+
+    // Post in project root.
+    let (code, out, err) = run_in_home(&project, home.path(), &["ask"], Some(NO_OPTIONS));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(json(&out)["id"], "q0001");
+
+    // Running from a nested subdir finds project's queue and posts q0002 there.
+    let (code, out, err) = run_in_home(&nested, home.path(), &["ask"], Some(NO_OPTIONS));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(json(&out)["id"], "q0002");
+    assert!(!nested.join(".quey").exists());
+
+    // Explicit -C targets `project` even from `other`.
+    let (code, out, err) = run_in_home(
+        &other,
+        home.path(),
+        &["-C", project.to_str().unwrap(), "list"],
+        None,
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(ids(&json(&out)), ["q0001", "q0002"]);
+
+    // QUEY_DIR targets `project` from `other`.
+    let output = Command::new(env!("CARGO_BIN_EXE_quey"))
+        .args(["get", "q0001"])
+        .current_dir(&other)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("QUEY_DIR", &project)
+        .output()
+        .expect("spawn quey");
+    assert_eq!(output.status.code(), Some(0));
+    let q = json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(q["id"], "q0001");
 }
