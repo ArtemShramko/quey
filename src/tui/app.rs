@@ -3,6 +3,7 @@
 use ratatui::widgets::ListState;
 
 use crate::model::{Answer, Question};
+use crate::sessions::Session;
 use crate::store::{Loaded, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ impl Filter {
 pub enum Focus {
     Questions,
     Options,
+    /// Session select mode, entered with PgUp/PgDn.
+    Sessions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +71,17 @@ pub struct App {
     pub should_quit: bool,
     pub questions_state: ListState,
     pub options_state: ListState,
+    /// Claude and Codex sessions running in this folder.
+    pub sessions: Vec<Session>,
+    /// Why sessions cannot be looked up on this machine, if they cannot.
+    pub sessions_error: Option<String>,
+    /// Index into `sessions`.
+    pub session_selected: usize,
+    /// Where focus goes back to when session select mode ends.
+    pub return_focus: Focus,
+    /// Pid of a session whose terminal the event loop should bring forward.
+    pub pending_jump: Option<u32>,
+    pub sessions_state: ListState,
 }
 
 impl App {
@@ -86,6 +100,12 @@ impl App {
             should_quit: false,
             questions_state: ListState::default(),
             options_state: ListState::default(),
+            sessions: Vec::new(),
+            sessions_error: None,
+            session_selected: 0,
+            return_focus: Focus::Questions,
+            pending_jump: None,
+            sessions_state: ListState::default(),
         };
         app.reload();
         app
@@ -117,8 +137,54 @@ impl App {
         }
         self.clamp();
         if !self.current_is_open() {
-            self.focus = Focus::Questions;
+            if self.focus == Focus::Options {
+                self.focus = Focus::Questions;
+            }
+            if self.return_focus == Focus::Options {
+                self.return_focus = Focus::Questions;
+            }
         }
+    }
+
+    /// Replaces the session list, keeping the selection on the same process.
+    pub fn set_sessions(&mut self, sessions: Vec<Session>) {
+        let current = self.sessions.get(self.session_selected).map(|s| s.pid);
+        self.sessions = sessions;
+        if let Some(pid) = current
+            && let Some(pos) = self.sessions.iter().position(|s| s.pid == pid)
+        {
+            self.session_selected = pos;
+        }
+        self.session_selected = self
+            .session_selected
+            .min(self.sessions.len().saturating_sub(1));
+        if self.sessions.is_empty() && self.focus == Focus::Sessions {
+            self.leave_sessions();
+        }
+    }
+
+    /// PgUp/PgDn: enters session select mode, or moves within it.
+    pub fn page_sessions(&mut self, delta: i32) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        if self.focus == Focus::Sessions {
+            self.session_selected = step(self.session_selected, delta, self.sessions.len() - 1);
+        } else {
+            self.return_focus = self.focus;
+            self.focus = Focus::Sessions;
+        }
+    }
+
+    /// Back to where the user was, with the selection they had.
+    pub fn leave_sessions(&mut self) {
+        if self.focus != Focus::Sessions {
+            return;
+        }
+        self.focus = match self.return_focus {
+            Focus::Options if self.current_is_open() => Focus::Options,
+            _ => Focus::Questions,
+        };
     }
 
     fn clamp(&mut self) {
@@ -163,11 +229,13 @@ impl App {
                 let max = self.current_question().map_or(0, |q| q.options.len());
                 self.option_selected = step(self.option_selected, delta, max);
             }
+            Focus::Sessions => self.leave_sessions(),
         }
     }
 
     pub fn toggle_focus(&mut self) {
         self.focus = match self.focus {
+            Focus::Sessions => return self.leave_sessions(),
             Focus::Questions if self.current_is_open() => Focus::Options,
             _ => Focus::Questions,
         };
@@ -196,9 +264,13 @@ impl App {
         };
     }
 
-    /// Enter in browse mode: open the options, save an option, or start free text.
+    /// Enter in browse mode: open the options, save an option, start free
+    /// text, or jump to the selected session's terminal.
     pub fn activate(&mut self) {
         match self.focus {
+            Focus::Sessions => {
+                self.pending_jump = self.sessions.get(self.session_selected).map(|s| s.pid);
+            }
             Focus::Questions => {
                 if self.current_is_open() {
                     self.focus = Focus::Options;
@@ -440,6 +512,104 @@ mod tests {
     fn saved_free_text_hints_when_arabic_graphemes_wrap() {
         let text = format!("one\n{}\n{}end", "لا".repeat(42), "لا".repeat(42));
         assert!(saved_free_text_screen(text).contains("quey get q0001"));
+    }
+
+    fn session(pid: u32, state: crate::sessions::State) -> Session {
+        Session {
+            agent: crate::sessions::Agent::Claude,
+            pid,
+            name: format!("session {pid}"),
+            state,
+            usage: Vec::new(),
+        }
+    }
+
+    fn press(app: &mut App, code: crate::tui::KeyCode) {
+        use crate::tui::{Event, KeyEvent, KeyModifiers, handle_event};
+        handle_event(app, Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn page_keys_select_sessions_and_movement_keys_return() {
+        use crate::sessions::State;
+        use crate::tui::KeyCode;
+
+        let (_dir, store) = store_with(2);
+        let mut app = App::new(store);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.focus, Focus::Questions, "no sessions, no mode");
+
+        app.set_sessions(vec![
+            session(10, State::Working),
+            session(20, State::Idle),
+            session(30, State::Waiting),
+        ]);
+        press(&mut app, KeyCode::Char('j')); // q0002
+        press(&mut app, KeyCode::Enter); // its options
+        press(&mut app, KeyCode::Char('j')); // option B
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.focus, Focus::Sessions);
+        assert_eq!(app.session_selected, 0, "entering does not move");
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.session_selected, 2);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.session_selected, 1);
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.pending_jump, Some(20));
+        assert_eq!(app.focus, Focus::Sessions);
+        assert!(app.current_is_open(), "Enter did not answer the question");
+
+        // A rescan in a new order keeps the selection on pid 20.
+        app.set_sessions(vec![session(20, State::Idle), session(10, State::Idle)]);
+        assert_eq!(app.session_selected, 0);
+
+        for back in [KeyCode::Char('j'), KeyCode::Up, KeyCode::Tab, KeyCode::Esc] {
+            press(&mut app, back);
+            assert_eq!(app.focus, Focus::Options, "{back:?}");
+            assert_eq!(app.current_id().as_deref(), Some("q0002"));
+            assert_eq!(app.option_selected, 1, "{back:?} only leaves");
+            press(&mut app, KeyCode::PageUp);
+            assert_eq!(app.focus, Focus::Sessions);
+        }
+    }
+
+    #[test]
+    fn session_mode_survives_reloads_and_ends_when_sessions_do() {
+        use crate::sessions::State;
+        use crate::tui::KeyCode;
+
+        let (dir, store) = store_with(1);
+        let mut app = App::new(store);
+        app.set_sessions(vec![session(10, State::Working)]);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::PageDown);
+        app.reload();
+        assert_eq!(app.focus, Focus::Sessions);
+        // The question is answered elsewhere, so its options are gone.
+        Store::open(dir.path())
+            .answer("q0001", Answer::FreeText { text: "x".into() })
+            .unwrap();
+        app.reload();
+        assert_eq!(app.focus, Focus::Sessions);
+        app.set_sessions(Vec::new());
+        assert_eq!(app.focus, Focus::Questions);
+    }
+
+    #[test]
+    fn shift_j_and_k_scroll_the_question_and_page_keys_do_not() {
+        use crate::tui::KeyCode;
+
+        let (_dir, store) = store_with(1);
+        let mut app = App::new(store);
+        press(&mut app, KeyCode::Char('J'));
+        assert_eq!(app.question_scroll, 5);
+        press(&mut app, KeyCode::Char('K'));
+        assert_eq!(app.question_scroll, 0);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.question_scroll, 0);
     }
 
     #[test]

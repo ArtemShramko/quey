@@ -12,9 +12,21 @@ const NO_OPTIONS: &str =
     r#"{"context":"Need a name","question":"What should the project be called?","options":[]}"#;
 
 fn run(dir: &Path, args: &[&str], stdin: Option<&str>) -> (i32, String, String) {
+    run_in_home(dir, dir, args, stdin)
+}
+
+/// Like `run`, with the user's home directory set to `home`.
+fn run_in_home(
+    dir: &Path,
+    home: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> (i32, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_quey"))
         .args(args)
         .current_dir(dir)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -177,4 +189,64 @@ fn instructions_print_the_agent_guide() {
     assert!(out.contains("quey ask"));
     assert!(out.contains("\"kind\": \"free_text\""));
     assert!(out.contains("Exit codes"));
+}
+
+const STATUS_INPUT: &str = r#"{"session_id":"5fc7-test","cwd":"/p","rate_limits":{"five_hour":{"used_percentage":42,"resets_at":4102444800},"seven_day":{"used_percentage":18,"resets_at":4102444800}}}"#;
+
+#[test]
+fn statusline_saves_the_usage_and_prints_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (code, out, err) =
+        run_in_home(dir.path(), home.path(), &["statusline"], Some(STATUS_INPUT));
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    let saved = std::fs::read_to_string(home.path().join(".quey/usage/5fc7-test.json")).unwrap();
+    let saved = json(&saved);
+    assert_eq!(saved["session_id"], "5fc7-test");
+    assert_eq!(saved["rate_limits"]["five_hour"]["used_percentage"], 42);
+    assert_eq!(saved["rate_limits"]["seven_day"]["used_percentage"], 18);
+    assert!(!dir.path().join(".quey").exists(), "nothing in the project");
+}
+
+#[test]
+fn statusline_stays_silent_on_input_it_cannot_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for input in [
+        "not json",
+        "",
+        r#"{"session_id":"../../escape","rate_limits":{"five_hour":{"used_percentage":1}}}"#,
+        r#"{"session_id":"no-limits-yet","cwd":"/p"}"#,
+    ] {
+        let (code, out, err) = run_in_home(dir.path(), home.path(), &["statusline"], Some(input));
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{input}");
+    }
+    assert!(!home.path().join(".quey").exists());
+    assert!(!home.path().join("escape.json").exists());
+}
+
+#[test]
+fn statusline_ignores_an_antigravity_payload_outside_an_agy_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let input = r#"{"product":"antigravity","cwd":"/p","session_id":"","agent_state":"initializing","email":"someone@example.com","quota":{"gemini-weekly":{"remaining_fraction":1,"reset_time":"2099-01-01T00:00:00Z"}}}"#;
+    let (code, out, err) = run_in_home(dir.path(), home.path(), &["statusline"], Some(input));
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    assert!(!home.path().join(".quey").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn statusline_runs_the_users_own_command_on_the_same_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let args = ["statusline", "--", "sh", "-c", "tr a-z A-Z; exit 7"];
+    let (code, out, _) = run_in_home(dir.path(), home.path(), &args, Some(STATUS_INPUT));
+    assert_eq!(code, 7);
+    assert_eq!(out, STATUS_INPUT.to_uppercase());
+    assert!(home.path().join(".quey/usage/5fc7-test.json").exists());
+
+    let missing = ["statusline", "--", "/no/such/command"];
+    let (code, out, _) = run_in_home(dir.path(), home.path(), &missing, Some(STATUS_INPUT));
+    assert_eq!((code, out.as_str()), (0, ""));
 }

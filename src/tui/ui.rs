@@ -1,22 +1,26 @@
-//! Rendering. Reads `App`, writes only the two `ListState`s.
+//! Rendering. Reads `App`, writes only the `ListState`s.
 
 use ratatui::Frame;
 use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, HighlightSpacing, List, ListItem, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::app::{App, Filter, Focus, Mode};
 use crate::model::{Answer, Question};
+use crate::sessions::{Session, State};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(main);
-    draw_questions(frame, app, left);
+    let [questions, sessions] =
+        Layout::vertical([Constraint::Fill(5), Constraint::Fill(3)]).areas(left);
+    draw_questions(frame, app, questions);
+    draw_sessions(frame, app, sessions);
     draw_detail(frame, app, right);
     draw_footer(frame, app, footer);
     if let Mode::FreeText { buffer } = &app.mode {
@@ -74,6 +78,80 @@ fn draw_questions(frame: &mut Frame, app: &mut App, area: Rect) {
     let selected = (!app.items.is_empty()).then_some(app.selected);
     app.questions_state.select(selected);
     frame.render_stateful_widget(list, area, &mut app.questions_state);
+}
+
+fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
+    let block = Block::bordered().title(format!(" Sessions ({}) ", app.sessions.len()));
+    if app.sessions.is_empty() {
+        let text = match &app.sessions_error {
+            Some(e) => format!("Cannot look up sessions: {e}"),
+            None => "No Claude, Codex or Antigravity sessions here.".to_string(),
+        };
+        frame.render_widget(
+            Paragraph::new(text)
+                .dim()
+                .wrap(Wrap { trim: false })
+                .block(block),
+            area,
+        );
+        return;
+    }
+    let usage: Vec<String> = app.sessions.iter().map(usage_text).collect();
+    let agent_width = column_width(app.sessions.iter().map(|s| s.agent.label()));
+    let state_width = column_width(app.sessions.iter().map(|s| s.state.label()));
+    let usage_width = column_width(usage.iter().map(String::as_str));
+    let items: Vec<ListItem> = app
+        .sessions
+        .iter()
+        .zip(&usage)
+        .map(|(session, usage)| {
+            let state = format!("{:<state_width$}", session.state.label());
+            let state = match session.state {
+                State::Working => state.yellow(),
+                State::Idle => state.green(),
+                State::Waiting => state.red(),
+                State::Other(_) => state.dim(),
+            };
+            ListItem::new(Line::from(vec![
+                format!("{:<agent_width$}", session.agent.label()).bold(),
+                Span::raw("  "),
+                state,
+                Span::raw("  "),
+                Span::raw(format!("{usage:<usage_width$}")),
+                Span::raw(if usage_width > 0 { "  " } else { "" }),
+                Span::raw(session.name.clone()),
+            ]))
+        })
+        .collect();
+    let mut list = List::new(items)
+        .block(block)
+        .highlight_symbol("> ")
+        .highlight_spacing(HighlightSpacing::Always);
+    if app.focus == Focus::Sessions {
+        list = list.highlight_style(Style::new().reversed());
+        app.sessions_state.select(Some(app.session_selected));
+    } else {
+        app.sessions_state.select(None);
+    }
+    frame.render_stateful_widget(list, area, &mut app.sessions_state);
+}
+
+/// `5h 42% 7d 18%`, or nothing when the session has reported no limits.
+fn usage_text(session: &Session) -> String {
+    session
+        .usage
+        .iter()
+        .map(|window| {
+            format!("{} {:.0}%", window.label, window.used_percent)
+                .trim_start()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn column_width<'a>(cells: impl Iterator<Item = &'a str>) -> usize {
+    cells.map(|cell| cell.chars().count()).max().unwrap_or(0)
 }
 
 fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -165,7 +243,7 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     );
     if max_scroll > 0 {
         let hint = format!(
-            " PgUp/PgDn scroll, {} more lines ",
+            " J/K scroll, {} more lines ",
             max_scroll - app.question_scroll
         );
         let hint_width = (hint.chars().count() as u16).min(question_area.width);
@@ -305,10 +383,13 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let keys = match (&app.mode, app.focus) {
         (Mode::FreeText { .. }, _) => "type your answer   Enter save   Esc cancel",
         (Mode::Browse, Focus::Questions) => {
-            "j/k move   Enter open   Tab options   PgUp/PgDn scroll text   f filter   c context   r reload   q quit"
+            "j/k move   Enter open   Tab options   PgUp/PgDn sessions   J/K scroll text   f filter   c context   r reload   q quit"
         }
         (Mode::Browse, Focus::Options) => {
-            "j/k move   Enter answer   Esc back   Tab questions   c context   q quit"
+            "j/k move   Enter answer   Esc back   Tab questions   PgUp/PgDn sessions   c context   q quit"
+        }
+        (Mode::Browse, Focus::Sessions) => {
+            "PgUp/PgDn move   Enter bring to front   j/k or Tab back   q quit"
         }
     };
     let status = app.status_line.clone().unwrap_or_default();
@@ -474,6 +555,88 @@ mod tests {
         let row = |y| (0..48).map(|x| screen[(x, y)].symbol()).collect::<String>();
         assert!(row(5).contains("previous line"));
         assert!(row(6).contains("end▏"));
+    }
+
+    fn screen_rows(app: &mut super::App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| super::draw(frame, app)).unwrap();
+        let screen = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| screen[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn sessions_pane_sits_under_the_questions_with_aligned_columns() {
+        use crate::sessions::{Agent, Session, State, Window};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::App::new(crate::store::Store::open(dir.path()));
+        let rows = screen_rows(&mut app, 160, 24);
+        let title = rows
+            .iter()
+            .position(|r| r.contains(" Sessions (0) "))
+            .unwrap();
+        assert!(title > 8, "below the questions list, not above it");
+        assert!(rows[title + 1].contains("No Claude, Codex or Antigravity sessions here."));
+        app.sessions_error = Some("no process table".into());
+        let failed = screen_rows(&mut app, 160, 24);
+        assert!(failed[title + 1].contains("Cannot look up sessions: no process table"));
+        app.sessions_error = None;
+        assert!(rows[0].contains(" Questions: posed (0) "));
+
+        let window = |label: &str, used_percent| Window {
+            label: label.into(),
+            used_percent,
+        };
+        app.set_sessions(vec![
+            Session {
+                agent: Agent::Claude,
+                pid: 1,
+                name: "Session watcher".into(),
+                state: State::Working,
+                usage: vec![window("5h", 41.6), window("7d", 18.0)],
+            },
+            Session {
+                agent: Agent::Codex,
+                pid: 2,
+                name: "Look around".into(),
+                state: State::Idle,
+                usage: vec![window("7d", 98.0)],
+            },
+            Session {
+                agent: Agent::Claude,
+                pid: 3,
+                name: "No usage yet".into(),
+                state: State::Waiting,
+                usage: Vec::new(),
+            },
+        ]);
+        let rows = screen_rows(&mut app, 160, 24);
+        let title = rows
+            .iter()
+            .position(|r| r.contains(" Sessions (3) "))
+            .unwrap();
+        // The left column is 56 cells wide; the last one is its border.
+        let left = |y: usize| rows[y].chars().take(55).collect::<String>();
+        assert_eq!(
+            left(title + 1).trim_end(),
+            "│  claude  working  5h 42% 7d 18%  Session watcher"
+        );
+        assert_eq!(
+            left(title + 2).trim_end(),
+            "│  codex   idle     7d 98%         Look around"
+        );
+        assert_eq!(
+            left(title + 3).trim_end(),
+            "│  claude  waiting                 No usage yet"
+        );
+
+        app.page_sessions(1);
+        app.page_sessions(1);
+        let rows = screen_rows(&mut app, 160, 24);
+        assert!(rows[title + 2].starts_with("│> codex "));
+        assert!(rows[23].contains("Enter bring to front"));
     }
 
     #[test]

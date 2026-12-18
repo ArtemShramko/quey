@@ -9,11 +9,14 @@ use std::time::{Duration, Instant};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::sessions::Watcher;
 use crate::store::Store;
 use app::{App, Focus, Mode};
 
 /// How often the queue directory is rescanned while idle.
 const TICK: Duration = Duration::from_secs(1);
+/// How often running sessions are looked up.
+const SESSIONS_TICK: Duration = Duration::from_secs(2);
 
 pub fn run() -> io::Result<()> {
     let mut app = App::new(Store::open_cwd()?);
@@ -40,16 +43,40 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         execute!(io::stdout(), event::EnableBracketedPaste)?;
         PasteGuard
     };
+    // Without a process table the queue still works; the pane says why it is empty.
+    let mut watcher = match Watcher::new(&std::env::current_dir()?) {
+        Ok(watcher) => Some(watcher),
+        Err(e) => {
+            app.sessions_error = Some(e);
+            None
+        }
+    };
+    if let Some(watcher) = &mut watcher {
+        watcher.prune_usage();
+        app.set_sessions(watcher.scan());
+    }
     let mut last_scan = Instant::now();
+    let mut last_sessions = Instant::now();
     while !app.should_quit {
         terminal.draw(|frame| ui::draw(frame, app))?;
         let timeout = TICK.saturating_sub(last_scan.elapsed());
         if event::poll(timeout)? {
             handle_event(app, event::read()?);
         }
+        if let Some(pid) = app.pending_jump.take()
+            && let Some(watcher) = &watcher
+        {
+            app.status_line = watcher.focus(pid).err();
+        }
         if last_scan.elapsed() >= TICK {
             app.reload();
             last_scan = Instant::now();
+        }
+        if last_sessions.elapsed() >= SESSIONS_TICK
+            && let Some(watcher) = &mut watcher
+        {
+            app.set_sessions(watcher.scan());
+            last_sessions = Instant::now();
         }
     }
     Ok(())
@@ -83,12 +110,16 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('c') if ctrl => app.should_quit = true,
+        // In session select mode the movement keys only lead back out.
         KeyCode::Char('j') | KeyCode::Down => app.move_selection(1),
         KeyCode::Char('k') | KeyCode::Up => app.move_selection(-1),
         KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
-        KeyCode::PageDown | KeyCode::Char('J') => app.scroll_question(5),
-        KeyCode::PageUp | KeyCode::Char('K') => app.scroll_question(-5),
+        KeyCode::PageDown => app.page_sessions(1),
+        KeyCode::PageUp => app.page_sessions(-1),
+        KeyCode::Char('J') => app.scroll_question(5),
+        KeyCode::Char('K') => app.scroll_question(-5),
         KeyCode::Enter => app.activate(),
+        KeyCode::Esc if app.focus == Focus::Sessions => app.leave_sessions(),
         KeyCode::Esc if app.focus == Focus::Options => app.focus = Focus::Questions,
         KeyCode::Char('f') => app.cycle_filter(),
         KeyCode::Char('c') => app.toggle_context(),

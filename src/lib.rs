@@ -6,5 +6,6 @@
 
 pub mod cli;
 pub mod model;
+pub mod sessions;
 pub mod store;
 pub mod tui;

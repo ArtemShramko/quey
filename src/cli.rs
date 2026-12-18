@@ -1,4 +1,5 @@
-//! The agent-facing commands: ask, list, get, instructions.
+//! The agent-facing commands (ask, list, get, instructions) and the status
+//! line hook for Claude Code.
 
 use std::fs;
 use std::io::{self, Read};
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::model::{NewQuestion, Status};
+use crate::sessions::usage;
 use crate::store::{Store, StoreError};
 
 /// The read-only guide printed by `quey instructions`.
@@ -37,6 +39,12 @@ pub enum Command {
     Get { id: String },
     /// Print the instructions for agents.
     Instructions,
+    /// Status line command for Claude Code: saves the session's usage % for the TUI.
+    Statusline {
+        /// Your own status line command, run with the same input; its output is shown.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
 }
 
 /// A failed command: message for stderr and the process exit code.
@@ -74,6 +82,13 @@ pub fn run(command: Command) -> Result<(), Failure> {
         Command::Get { id } => get(&id),
         Command::Instructions => {
             print!("{AGENT_INSTRUCTIONS}");
+            Ok(())
+        }
+        Command::Statusline { command } => {
+            let code = usage::statusline(&command);
+            if code != 0 {
+                std::process::exit(code);
+            }
             Ok(())
         }
     }
