@@ -400,7 +400,7 @@ fn push_bullet<'a>(
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let keys = match (&app.mode, app.focus) {
         (Mode::FreeText { .. }, _) => {
-            "Enter save   Ctrl+J/Shift+Enter newline   Left/Right move   Ctrl+W/U edit   Esc cancel"
+            "Enter save   Ctrl+J newline   Left/Right move   Ctrl+W/U edit   Esc cancel"
         }
         (Mode::Browse, Focus::Questions) => {
             "j/k move   Enter open   Tab options   PgUp/PgDn sessions   J/K g/G scroll   v pager   f filter   c context   r reload   q quit"

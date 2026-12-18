@@ -40,7 +40,7 @@ The queue lives in `<root>/.quey/questions/`, one JSON file per question. `quey`
 | j / k, arrows, Tab, Esc, on a session | back to where you were |
 | q | quit |
 
-In the free-text editor: `Left` / `Right` move the cursor, `Home` / `Ctrl+A` and `End` / `Ctrl+E` jump to line ends, `Backspace` / `Delete` / `Ctrl+W` / `Ctrl+U` edit, `Ctrl+J` / `Shift+Enter` / `Alt+Enter` insert a newline, `Enter` saves, and `Esc` cancels.
+In the free-text editor: `Left` / `Right` move the cursor, `Home` / `Ctrl+A` and `End` / `Ctrl+E` jump to line ends, `Backspace` / `Delete` / `Ctrl+W` / `Ctrl+U` edit, `Ctrl+J` / `Alt+Enter` insert a newline, `Enter` saves, and `Esc` cancels.
 
 ## Sessions
 
