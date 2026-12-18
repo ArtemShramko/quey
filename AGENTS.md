@@ -2,7 +2,7 @@
 
 quey is a queue of decisions you hand to the human. You post a question, carry on with work that does not depend on it, and read the answer back later. The human answers in a terminal UI. You never edit the queue files yourself.
 
-The queue is `<root>/.quey/questions/`. By default, `quey` walks up from the current directory to the nearest existing `.quey/questions/` (stopping before `$HOME`) and falls back to the current directory. Pass `-C <dir>` / `--dir <dir>` or set `QUEY_DIR` to target a specific root.
+The queue is `<root>/.quey/questions/`. By default, `quey` walks up from the current directory to the nearest existing `.quey/questions/` (stopping before `$HOME`) and falls back to the current directory. Pass `-C <dir>` / `--dir <dir>` or set `QUEY_DIR` to target a specific root, which must exist.
 
 ## When to post
 

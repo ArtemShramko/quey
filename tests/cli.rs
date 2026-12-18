@@ -406,4 +406,12 @@ fn queue_root_discovers_ancestor_and_respects_flag_and_env() {
     assert_eq!(output.status.code(), Some(0));
     let q = json(&String::from_utf8_lossy(&output.stdout));
     assert_eq!(q["id"], "q0001");
+
+    // A mistyped root is refused instead of becoming a new queue.
+    let typo = home.path().join("porject");
+    let args = ["-C", typo.to_str().unwrap(), "ask"];
+    let (code, out, err) = run_in_home(&other, home.path(), &args, Some(NO_OPTIONS));
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("no such directory"), "{err}");
+    assert!(!typo.exists());
 }

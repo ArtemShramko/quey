@@ -99,13 +99,16 @@ impl Store {
 
     /// Resolves the queue root: explicit `-C`/`--dir`, else `QUEY_DIR`, else
     /// the nearest ancestor containing `.quey/questions` (stopping before
-    /// `$HOME`), else the current working directory.
+    /// `$HOME`), else the current working directory. An explicit root must
+    /// exist, so a typo cannot start a queue nobody reads.
     pub fn resolve(explicit: Option<&Path>) -> io::Result<Store> {
-        if let Some(root) = explicit {
+        let from_env = std::env::var_os("QUEY_DIR").filter(|v| !v.is_empty());
+        if let Some(root) = explicit.or(from_env.as_deref().map(Path::new)) {
+            if !root.is_dir() {
+                let message = format!("no such directory: {}", root.display());
+                return Err(io::Error::new(io::ErrorKind::NotFound, message));
+            }
             return Ok(Self::open(root));
-        }
-        if let Some(root) = std::env::var_os("QUEY_DIR").filter(|v| !v.is_empty()) {
-            return Ok(Self::open(PathBuf::from(root)));
         }
         let cwd = std::env::current_dir()?;
         Ok(Self::discover(&cwd, std::env::home_dir().as_deref()))
