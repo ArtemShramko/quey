@@ -72,6 +72,10 @@ pub struct App {
     pub question_scroll: u16,
     /// First visible line of a long context block ([/]).
     pub context_scroll: u16,
+    /// Rows the question and context were last drawn with. One scroll step
+    /// never exceeds them, so no line is skipped.
+    pub question_rows: u16,
+    pub context_rows: u16,
     pub status_line: Option<String>,
     pub should_quit: bool,
     pub questions_state: ListState,
@@ -102,6 +106,8 @@ impl App {
             show_context: false,
             question_scroll: 0,
             context_scroll: 0,
+            question_rows: u16::MAX,
+            context_rows: u16::MAX,
             status_line: None,
             should_quit: false,
             questions_state: ListState::default(),
@@ -152,6 +158,8 @@ impl App {
         self.clamp();
         if self.current_id() != current_id || !self.current_is_open() {
             self.option_selected = 0;
+            self.question_scroll = 0;
+            self.context_scroll = 0;
             if self.focus == Focus::Options {
                 self.focus = Focus::Questions;
             }
@@ -274,7 +282,7 @@ impl App {
 
     /// Scrolls the question text; the renderer clamps the offset to the text.
     pub fn scroll_question(&mut self, delta: i32) {
-        self.question_scroll = shift_u16(self.question_scroll, delta);
+        self.question_scroll = shift_u16(self.question_scroll, delta, self.question_rows);
     }
 
     pub fn scroll_question_to(&mut self, line: u16) {
@@ -284,7 +292,7 @@ impl App {
     /// Scrolls the context pane when visible; the renderer clamps the offset.
     pub fn scroll_context(&mut self, delta: i32) {
         if self.show_context {
-            self.context_scroll = shift_u16(self.context_scroll, delta);
+            self.context_scroll = shift_u16(self.context_scroll, delta, self.context_rows);
         }
     }
 
@@ -459,11 +467,13 @@ impl App {
     }
 }
 
-fn shift_u16(value: u16, delta: i32) -> u16 {
+/// Moves `value` by `delta`, but by no more than `rows`.
+fn shift_u16(value: u16, delta: i32, rows: u16) -> u16 {
+    let step = (delta.unsigned_abs() as u16).min(rows.max(1));
     if delta < 0 {
-        value.saturating_sub(delta.unsigned_abs() as u16)
+        value.saturating_sub(step)
     } else {
-        value.saturating_add(delta as u16)
+        value.saturating_add(step)
     }
 }
 

@@ -245,6 +245,7 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         .saturating_sub(usize::from(question_area.height))
         .min(usize::from(u16::MAX)) as u16;
     app.question_scroll = app.question_scroll.min(max_scroll);
+    app.question_rows = question_area.height;
     let block = if max_scroll > 0 {
         let hint = format!(" J/K +{} ", max_scroll - app.question_scroll);
         base_block.title(Line::from(hint).dim().right_aligned())
@@ -263,6 +264,7 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
             .saturating_sub(ctx_visible)
             .min(usize::from(u16::MAX)) as u16;
         app.context_scroll = app.context_scroll.min(max_ctx_scroll);
+        app.context_rows = ctx_visible as u16;
         let mut ctx_block = Block::bordered().title(" context (agent notes, c hides) ");
         if max_ctx_scroll > 0 {
             let hint = format!(" [/] scroll, {} more ", max_ctx_scroll - app.context_scroll);
@@ -322,9 +324,11 @@ fn answer_may_overflow(text: &str, area: Rect) -> bool {
 /// is cut and says where the rest is.
 fn fit<'a>(mut option: Text<'a>, rows: usize, id: &str) -> ListItem<'a> {
     if option.height() > rows {
-        option.lines.truncate(rows.saturating_sub(1));
-        let rest = format!("   cut: quey get {id} shows all");
-        option.lines.push(Line::from(rest.yellow()));
+        option.lines.truncate(rows.max(2) - 1);
+        if rows > 1 {
+            let rest = format!("   cut: quey get {id} shows all");
+            option.lines.push(Line::from(rest.yellow()));
+        }
     }
     ListItem::new(option)
 }
@@ -336,10 +340,12 @@ fn option_items(question: &Question, width: u16) -> Vec<Text<'_>> {
         .iter()
         .enumerate()
         .map(|(i, option)| {
-            let mut lines = vec![Line::from(vec![
-                format!("{}. ", i + 1).bold(),
-                option.label.clone().bold(),
-            ])];
+            let mut lead = format!("{}. ", i + 1);
+            let mut lines = Vec::new();
+            for piece in wrap_words(&option.label, text_width) {
+                lines.push(Line::from(vec![lead.bold(), piece.bold()]));
+                lead = "   ".to_string();
+            }
             for pro in &option.pros {
                 push_bullet(&mut lines, "+", pro, text_width, |s| s.green());
             }
@@ -367,7 +373,14 @@ fn draw_options(
     items: Vec<ListItem<'_>>,
     area: Rect,
 ) {
-    let title = if answered {
+    let rows: usize = items.iter().map(ListItem::height).sum();
+    let all = format!(
+        " Options offered: quey get {} shows all ",
+        app.current_id().unwrap_or_default()
+    );
+    let title = if answered && rows + 2 > usize::from(area.height) {
+        &all
+    } else if answered {
         " Options offered "
     } else if app.focus == Focus::Options {
         " Options: Enter answers, Esc goes back "
@@ -572,15 +585,15 @@ fn input_line_with_cursor(text: &str, cursor_col: usize, width: u16) -> Line<'_>
     Line::from(spans)
 }
 
-/// Word-wraps to `width` terminal columns; words longer than the width overflow.
+/// Word-wraps to `width` terminal columns and breaks words longer than that.
 fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut lines = Vec::new();
     for raw in text.lines() {
         let mut current = String::new();
         let mut current_width = 0usize;
-        for word in raw.split_whitespace() {
-            let word_width = display_width(word);
+        for word in raw.split_whitespace().flat_map(|word| pieces(word, width)) {
+            let word_width = display_width(&word);
             let needed = current_width + usize::from(!current.is_empty()) + word_width;
             if !current.is_empty() && needed > width {
                 lines.push(std::mem::take(&mut current));
@@ -590,7 +603,7 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
                 current.push(' ');
                 current_width += 1;
             }
-            current.push_str(word);
+            current.push_str(&word);
             current_width += word_width;
         }
         lines.push(current);
@@ -601,14 +614,35 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// `word` in pieces no wider than `width`; all but the last fill it, so
+/// `wrap_words` puts each on its own line.
+fn pieces(word: &str, width: usize) -> Vec<String> {
+    let mut pieces = vec![String::new()];
+    let mut used = 0;
+    for symbol in word.graphemes(true) {
+        let cells = display_width(symbol);
+        if used + cells > width {
+            pieces.push(String::new());
+            used = 0;
+        }
+        pieces.last_mut().unwrap().push_str(symbol);
+        used += cells;
+    }
+    pieces
+}
+
 /// Wraps the way it draws, so `line_count` gives the exact scroll range. Tabs
 /// become spaces because ratatui drops control characters.
 fn wrapped(text: &str) -> Paragraph<'static> {
     Paragraph::new(text.replace('\t', "    ")).wrap(Wrap { trim: false })
 }
 
+/// Columns `s` takes when drawn; ratatui leaves control characters out.
 fn display_width(s: &str) -> usize {
-    s.graphemes(true).map(|g| usize::from(g.cell_width())).sum()
+    s.graphemes(true)
+        .filter(|g| !g.contains(char::is_control))
+        .map(|g| usize::from(g.cell_width()))
+        .sum()
 }
 
 #[cfg(test)]
@@ -778,6 +812,53 @@ mod tests {
         );
         assert_eq!(wrap_words("a\n\nb", 20), vec!["a", "", "b"]);
         assert_eq!(wrap_words("", 20), vec![""]);
+        assert_eq!(
+            wrap_words("see /a/very/long/path ok", 8),
+            vec!["see", "/a/very/", "long/pat", "h ok"]
+        );
+        assert_eq!(wrap_words("界界界界界", 9), vec!["界界界界", "界"]);
+        assert_eq!(wrap_words("red\x1b[31m\x07", 20).len(), 1);
+    }
+
+    #[test]
+    fn every_line_of_a_question_and_its_context_can_be_scrolled_to() {
+        use crate::model::NewQuestion;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path());
+        let lines = |name: &str| (10..40).map(|i| format!("{name}{i}\n")).collect::<String>();
+        let label = "a label much longer than the pane is wide ".repeat(2) + "TAIL";
+        let option = crate::model::ChoiceOption {
+            label,
+            pros: vec!["p\n".repeat(5)],
+            cons: vec!["c\n".repeat(5)],
+        };
+        for _ in 0..2 {
+            store
+                .create(NewQuestion {
+                    context: lines("ctx"),
+                    question: lines("line"),
+                    options: vec![option.clone()],
+                })
+                .unwrap();
+        }
+        let mut app = super::App::new(store);
+        app.toggle_context();
+        let mut seen = String::new();
+        for _ in 0..40 {
+            seen += &screen_rows(&mut app, 80, 24).join("\n");
+            app.scroll_question(5);
+            app.scroll_context(3);
+        }
+        for i in 10..40 {
+            assert!(seen.contains(&format!("line{i}")), "line{i}");
+            assert!(seen.contains(&format!("ctx{i}")), "ctx{i}");
+        }
+        assert!(seen.contains("TAIL"), "the whole label is drawn");
+
+        app.activate();
+        app.activate(); // answers q0001; q0002 opens at its top
+        assert_eq!((app.question_scroll, app.context_scroll), (0, 0));
     }
 
     #[test]
@@ -831,7 +912,7 @@ mod tests {
         let before = screen_rows(&mut app, 100, 20).join("\n");
         assert!(before.contains("ctx line 0"));
         assert!(!before.contains("ctx line 29"));
-        app.scroll_context(100);
+        app.context_scroll = u16::MAX;
         let after = screen_rows(&mut app, 100, 20).join("\n");
         assert!(
             after.contains("ctx line 29"),
@@ -871,6 +952,8 @@ mod tests {
                     let screen = screen_rows(&mut app, 80, 24).join("\n");
                     let case = format!("{question_lines} {bullet_words} {context}:\n{screen}");
                     assert!(screen.contains(label), "{case}");
+                    let tiny = screen_rows(&mut app, 40, 12).join("\n");
+                    assert!(tiny.contains(label), "{tiny}");
                     let cut = bullet_words == 120 && selected < 2;
                     assert!(!cut || screen.contains("cut: quey get q0001"), "{case}");
                 }

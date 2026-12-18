@@ -32,7 +32,7 @@ The queue lives in `<root>/.quey/questions/`, one JSON file per question. `quey`
 | f | filter: posed (default), answered, all |
 | c | show or hide the agent's context notes |
 | r | reload now (the list also refreshes every second) |
-| J / K, g / G | scroll a long question (5 lines, top, bottom) |
+| J / K, g / G | scroll a long question (up to 5 lines, top, bottom) |
 | [ / ] | scroll a long context block |
 | PgUp / PgDn | select a session in the Sessions pane; press again to move |
 | Enter, on a session | bring that session's terminal to the front |
@@ -45,7 +45,7 @@ In the free-text editor: `Left` / `Right` move the cursor, `Home` / `Ctrl+A` and
 
 The pane under the question list shows the Claude Code, Codex CLI and Antigravity CLI sessions whose working folder is this project or below it. Each row has the agent, its state (working, idle, or waiting on you), the subscription % the session last reported, and its name. The pane refreshes every two seconds.
 
-Codex writes its usage to its own session files, so its % needs no setup. Codex threads run from a desktop app or an IDE extension are not listed. A Codex row never shows waiting: one that says working may be waiting on you. With several Codex sessions in one folder, a row follows the thread its session started with. It has no name or state if the session was resumed, or opened within 15 seconds of another.
+Codex writes its usage to its own session files, so its % needs no setup. Codex threads run from a desktop app or an IDE extension are not listed. A Codex row never shows waiting: one that says working may be waiting on you. With several Codex sessions in one folder, a row follows the thread its session started with. It may have no name or state if the session was resumed, or opened within 15 seconds of another.
 
 ### Claude usage %
 
