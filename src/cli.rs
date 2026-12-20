@@ -57,7 +57,7 @@ pub enum Command {
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
     },
-    /// Delete an unanswered question. Refuses if already answered.
+    /// Remove an unanswered question. Refuses if already answered.
     Drop { id: String },
     /// Print the instructions for agents.
     Instructions,

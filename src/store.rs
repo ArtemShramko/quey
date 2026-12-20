@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_deletes_posed_and_refuses_answered() {
+    fn drop_removes_posed_and_refuses_answered() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path());
         let q1 = store.create(new_question("a")).unwrap();

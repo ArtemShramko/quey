@@ -105,7 +105,7 @@ quey ask question.json            # or pipe JSON on stdin; prints {"id","status"
 quey list --status posed          # JSON array
 quey get q0001                    # one question with its answer
 quey wait q0001                   # block until answered (--any, --timeout SECS)
-quey drop q0001                   # delete an unanswered question
+quey drop q0001                   # remove an unanswered question
 ```
 
 Pass `-C <dir>` / `--dir <dir>` or set `QUEY_DIR` on any command to target a specific project directory. `quey instructions` prints the full guide, including the question JSON format.

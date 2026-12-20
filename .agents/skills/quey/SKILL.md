@@ -98,7 +98,7 @@ Exit code `3` means `--timeout` elapsed before an answer arrived.
 ```sh
 quey get q0007              # one question with its answer
 quey list --status posed    # currently open questions
-quey drop q0007             # delete an obsolete unanswered question
+quey drop q0007             # remove an obsolete unanswered question
 ```
 
 - Avoid dumping bare `quey list` or `quey list --status answered` straight into

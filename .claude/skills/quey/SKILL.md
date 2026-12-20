@@ -38,7 +38,7 @@ Prints `{"id":"q0007","status":"posed"}`. Exit code 2 means the JSON was rejecte
 quey get q0007              # one question with its answer
 quey wait q0007             # block until answered and print JSON (--any, --timeout SECS)
 quey list --status posed    # still open
-quey drop q0007             # delete an obsolete unanswered question
+quey drop q0007             # remove an obsolete unanswered question
 ```
 
 Avoid dumping unfiltered `quey list` or `--status answered` directly into context on mature queues; pipe through `jq` if inspecting history.
