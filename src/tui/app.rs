@@ -80,6 +80,8 @@ pub struct App {
     pub option_scroll: (Option<String>, usize, u16),
     /// Lines of the selected option drawn at once.
     pub option_rows: u16,
+    /// True when the selected option was cut, so J/K scroll it.
+    pub option_cut: bool,
     pub status_line: Option<String>,
     pub should_quit: bool,
     pub questions_state: ListState,
@@ -114,6 +116,7 @@ impl App {
             context_rows: u16::MAX,
             option_scroll: (None, 0, 0),
             option_rows: u16::MAX,
+            option_cut: false,
             status_line: None,
             should_quit: false,
             questions_state: ListState::default(),

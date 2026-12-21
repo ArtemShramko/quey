@@ -308,12 +308,16 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         &format!("   cut: quey get {} shows all", question.id)
     };
     let chosen = (open && app.focus == Focus::Options).then_some(app.option_selected);
+    app.option_cut = false;
     let mut items = Vec::with_capacity(options.len());
     for (i, option) in options.into_iter().enumerate() {
-        let skip = (chosen == Some(i)).then(|| usize::from(app.option_offset()));
+        // Scrolling needs a row for the label and one for the notice.
+        let scroll = chosen == Some(i) && option.height() > rows && rows > 2;
+        let skip = scroll.then(|| usize::from(app.option_offset()));
         let (item, skip) = fit(option, rows, skip, other);
-        if chosen == Some(i) {
+        if scroll {
             app.option_scroll = (app.current_id(), i, skip as u16);
+            app.option_cut = true;
         }
         items.push(item);
     }
@@ -347,12 +351,18 @@ fn fit<'a>(
     if option.height() <= rows {
         return (ListItem::new(option), 0);
     }
-    let shown = rows.saturating_sub(2);
+    // Two rows or fewer hold no notice, so they show the text instead.
+    let notice = rows > 2;
+    let shown = if notice {
+        rows - 2
+    } else {
+        rows.saturating_sub(1)
+    };
     let rest = option.lines.split_off(1);
     let from = skip.map_or(0, |skip| skip.min(rest.len() - shown));
     let below = rest.len() - shown - from;
     option.lines.extend(rest.into_iter().skip(from).take(shown));
-    if rows > 1 {
+    if notice {
         let notice = match skip {
             Some(_) => format!("   J/K: {from} lines above, {below} below"),
             None => other.to_string(),
@@ -431,7 +441,11 @@ fn draw_options(
         list = list.highlight_style(highlight).highlight_symbol("> ");
         app.options_state.select(Some(app.option_selected));
     }
-    frame.render_stateful_widget(list, inner, &mut app.options_state);
+    // Once the selection moves past the last item shown, a List draws only up
+    // to it. The second pass starts at the offset the first one settled on
+    // and draws every item that fits.
+    frame.render_stateful_widget(&list, inner, &mut app.options_state);
+    frame.render_stateful_widget(&list, inner, &mut app.options_state);
     // A List draws whole items only, so say how many it left out.
     let mut room = usize::from(inner.height);
     let shown = heights[app.options_state.offset().min(heights.len())..]
@@ -440,7 +454,7 @@ fn draw_options(
         .count();
     let hidden = heights.len() - shown;
     let block = if hidden > 0 && !answered {
-        block.title(Line::from(format!(" {hidden} more ")).right_aligned())
+        block.title_bottom(Line::from(format!(" {hidden} more ")).right_aligned())
     } else {
         block
     };
@@ -1085,6 +1099,67 @@ mod tests {
         assert_eq!(
             app.question_scroll, 0,
             "J/K moved the option, not the question"
+        );
+    }
+
+    #[test]
+    fn the_count_is_right_after_the_list_scrolls_down() {
+        use crate::model::NewQuestion;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path());
+        let one = |label: &str| crate::model::ChoiceOption {
+            label: label.into(),
+            pros: vec!["a pro".into()],
+            cons: vec!["a con".into()],
+        };
+        store
+            .create(NewQuestion {
+                context: "c".into(),
+                question: "Which?".into(),
+                options: ["A", "B", "C", "D", "E"].map(one).into(),
+            })
+            .unwrap();
+        let mut app = super::App::new(store);
+        app.toggle_focus();
+        app.move_selection(4); // option 5
+        let screen = screen_rows(&mut app, 80, 24).join("\n");
+        assert!(screen.contains("6. Free text"), "{screen}");
+        assert!(screen.contains(" 1 more "), "{screen}");
+    }
+
+    #[test]
+    fn j_and_k_scroll_the_question_when_the_option_fits() {
+        use crate::model::NewQuestion;
+        use crate::tui::{Event, KeyCode, KeyEvent, KeyModifiers, handle_event};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path());
+        store
+            .create(NewQuestion {
+                context: "c".into(),
+                question: "line\n".repeat(40),
+                options: vec![option("Short", vec!["a pro".into()])],
+            })
+            .unwrap();
+        let mut app = super::App::new(store);
+        app.toggle_focus();
+        screen_rows(&mut app, 80, 24);
+        let key = KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE);
+        handle_event(&mut app, Event::Key(key));
+        assert!(app.question_scroll > 0);
+    }
+
+    #[test]
+    fn an_option_in_two_rows_shows_text_not_a_notice() {
+        let tall =
+            ratatui::text::Text::from((0..10).map(|i| format!("line {i}\n")).collect::<String>());
+        let (item, _) = super::fit(tall, 2, None, "notice");
+        assert_eq!(item.height(), 2);
+        let text = format!("{item:?}");
+        assert!(
+            text.contains("line 1") && !text.contains("notice"),
+            "{text}"
         );
     }
 }
