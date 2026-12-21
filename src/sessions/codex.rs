@@ -36,6 +36,8 @@ const MTIME_SLACK_SECS: u64 = 2;
 pub(crate) struct Cache {
     meta: HashMap<PathBuf, Meta>,
     tails: HashMap<PathBuf, Tail>,
+    /// The process each thread was last shown for, and the scan time.
+    owners: HashMap<PathBuf, (u32, u64)>,
 }
 
 #[derive(Clone)]
@@ -84,6 +86,7 @@ pub(crate) fn sessions(
         .map(|p| {
             let codex_home = p.codex_home.clone();
             let codex_home = codex_home.or_else(|| home.map(|h| h.join(".codex")));
+            let codex_home = codex_home.map(|h| canonical(&h));
             (p, codex_home, p.cwd.as_deref().map(canonical))
         })
         .collect();
@@ -118,18 +121,40 @@ pub(crate) fn sessions(
             let listing = listings
                 .entry(codex_home.clone())
                 .or_insert_with(|| list_rollouts(&codex_home.join("sessions")));
-            let found = listing.iter().find(|rollout| {
-                rollout.modified + MTIME_SLACK_SECS >= process.start_time
-                    && cache.meta(&rollout.path).is_some_and(|meta| {
-                        meta.cli
-                            && meta.exec == exec
-                            && meta.cwd == *cwd
-                            && (peers.is_empty()
-                                || opened(process.start_time, &meta)
-                                    && !peers.iter().any(|at| opened(*at, &meta)))
-                    })
-            });
+            let start = process.start_time;
+            let owner = |cache: &Cache, rollout: &Rollout| cache.owners.get(&rollout.path).copied();
+            let candidates: Vec<&Rollout> = listing
+                .iter()
+                .filter(|rollout| {
+                    rollout.modified + MTIME_SLACK_SECS >= start
+                        // Shown for another process since this one started:
+                        // theirs, even after they exit.
+                        && owner(cache, rollout).is_none_or(|(pid, seen)| pid == process.pid || seen < start)
+                        && cache.meta(&rollout.path).is_some_and(|meta| {
+                            meta.cli
+                                && meta.exec == exec
+                                && meta.cwd == *cwd
+                                && (peers.is_empty()
+                                    || opened(start, &meta)
+                                        && !peers.iter().any(|at| opened(*at, &meta)))
+                        })
+                })
+                .collect();
+            // Alone, a session follows its newest thread. Beside others, it
+            // keeps the thread it had, or takes the only one it can have made.
+            let found = if peers.is_empty() {
+                candidates.first().copied()
+            } else {
+                let kept = candidates.iter().find(|rollout| {
+                    owner(cache, rollout).is_some_and(|(pid, _)| pid == process.pid)
+                });
+                kept.or((candidates.len() == 1).then(|| &candidates[0]))
+                    .copied()
+            };
             if let Some(rollout) = found {
+                cache
+                    .owners
+                    .insert(rollout.path.clone(), (process.pid, now));
                 let tail = cache.tail(&rollout.path, rollout.len);
                 session.state = if tail.working {
                     State::Working
@@ -158,7 +183,11 @@ pub(crate) fn sessions(
 }
 
 fn is_exec(process: &Proc) -> bool {
-    process.args.iter().skip(1).any(|arg| arg == "exec")
+    process
+        .args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "exec" || arg == "e")
 }
 
 fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
@@ -643,6 +672,68 @@ mod tests {
         f.thread("cccccccc-3333", 18, 0, &[STARTED]);
         let rows = f.scan(&[f.process(4, 20), f.process(5, 19)]);
         assert!(rows.iter().all(|s| s.name.is_empty()), "{rows:?}");
+    }
+
+    #[test]
+    fn a_session_keeps_its_thread_when_a_peer_exits_or_starts_another() {
+        let f = fixture();
+        let mut cache = Cache::default();
+        let mut scan = |procs: &[Proc]| {
+            let rows = sessions(procs, &f.root, None, &mut cache, f.now);
+            let rows = rows.into_iter().map(|s| (s.pid, s.name, s.state));
+            rows.collect::<Vec<_>>()
+        };
+        let named = |pid, name: &str, state| (pid, name.to_string(), state);
+        f.thread("aaaaaaaa-1111", 99, 30, &[STARTED, COMPLETE]);
+        f.thread("bbbbbbbb-2222", 39, 1, &[STARTED]);
+        let both = [f.process(1, 100), f.process(2, 40)];
+        assert_eq!(
+            scan(&both),
+            vec![
+                named(1, "aaaaaaaa", State::Idle),
+                named(2, "bbbbbbbb", State::Working)
+            ]
+        );
+        // Session 2 exits mid-turn: its thread was written last, but it is not 1's.
+        assert_eq!(scan(&both[..1]), vec![named(1, "aaaaaaaa", State::Idle)]);
+
+        // Session 3 has a thread; session 1 runs /new inside 3's first 15 s.
+        f.thread("cccccccc-3333", 9, 9, &[STARTED, COMPLETE]);
+        let with_3 = [f.process(1, 100), f.process(3, 10)];
+        assert_eq!(scan(&with_3)[1], named(3, "cccccccc", State::Idle));
+        f.thread("dddddddd-4444", 5, 0, &[STARTED]);
+        assert_eq!(scan(&with_3)[1], named(3, "cccccccc", State::Idle));
+    }
+
+    #[test]
+    fn the_exec_alias_and_a_symlinked_home_are_matched() {
+        let f = fixture();
+        let exec = f.meta("bbbbbbbb-2222", &f.root, r#","originator":"codex_exec""#);
+        f.write("bbbbbbbb-2222", 1, &exec, &[STARTED]);
+        let alias = Proc {
+            args: vec!["codex".into(), "e".into(), "fix it".into()],
+            ..f.process(2, 40)
+        };
+        let rows = f.scan(std::slice::from_ref(&alias));
+        assert_eq!(
+            (rows[0].name.as_str(), &rows[0].state),
+            ("bbbbbbbb", &State::Working)
+        );
+
+        #[cfg(unix)]
+        {
+            f.thread("aaaaaaaa-1111", 99, 30, &[STARTED]);
+            f.thread("cccccccc-3333", 39, 1, &[STARTED]);
+            let link = f.home.with_file_name("codex-link");
+            std::os::unix::fs::symlink(&f.home, &link).unwrap();
+            let linked = Proc {
+                codex_home: Some(link),
+                ..f.process(3, 40)
+            };
+            let rows = f.scan(&[f.process(1, 100), linked]);
+            let names: Vec<_> = rows.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["aaaaaaaa", "cccccccc"]);
+        }
     }
 
     #[test]
