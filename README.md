@@ -19,7 +19,7 @@ quey                  # open the TUI
 quey instructions     # what agents are told; point them at it
 ```
 
-The queue lives in `<root>/.quey/questions/`, one JSON file per question. `quey` walks up from the current directory to the nearest existing `.quey/questions/` (stopping before `$HOME`), falling back to the current directory; pass `-C <dir>` / `--dir <dir>` or set `QUEY_DIR` to override it. Add `.quey/` to the project's `.gitignore` if questions should not be committed.
+The queue lives in `<root>/.quey/questions/`, one JSON file per question. `quey` walks up from the current directory to the nearest existing `.quey/questions/` (stopping before `$HOME`), falling back to the current directory; pass `-C <dir>` / `--dir <dir>` or set `QUEY_DIR` to override it. Add `.quey/` to the project's `.gitignore` if questions should not be committed. If they are, ignore the empty `.quey/questions/.lock` that answering or dropping creates.
 
 ## Keys
 

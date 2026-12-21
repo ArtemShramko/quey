@@ -211,13 +211,19 @@ impl Store {
     }
 
     /// Holds the queue's lock until dropped, so two writers cannot both find
-    /// `id` posed and both write it.
+    /// `id` posed and both write it. Any open handle can hold the lock, so an
+    /// existing lock file is opened for reading, or else for writing.
     fn lock(&self, id: &str) -> Result<File, StoreError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join(LOCK_FILE));
+        let path = self.dir.join(LOCK_FILE);
+        let file = File::open(&path).or_else(|e| match e.kind() {
+            io::ErrorKind::NotFound => OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path),
+            io::ErrorKind::PermissionDenied => OpenOptions::new().write(true).open(&path),
+            _ => Err(e),
+        });
         let file = match file {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -492,6 +498,25 @@ mod tests {
             let saved = done.iter().filter(|r| r.is_ok()).count();
             assert_eq!(saved, 1, "round {round}: {done:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_this_user_cannot_write_still_locks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let id = store.create(new_question("a")).unwrap().id;
+        let lock = store.dir().join(LOCK_FILE);
+        File::create(&lock).unwrap();
+        for mode in [0o444, 0o222] {
+            fs::set_permissions(&lock, fs::Permissions::from_mode(mode)).unwrap();
+            let id = store.create(new_question("b")).unwrap().id;
+            store.drop_posed(&id).unwrap();
+        }
+        let text = "ok".to_string();
+        store.answer(&id, Answer::FreeText { text }).unwrap();
     }
 
     #[test]
