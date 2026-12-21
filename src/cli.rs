@@ -1,8 +1,9 @@
 //! The agent-facing commands (ask, list, get, wait, drop, instructions) and
 //! the status line hook for Claude Code and Antigravity CLI.
 
+use std::fmt::Display;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -104,10 +105,7 @@ pub fn run(command: Command, dir: Option<&Path>) -> Result<(), Failure> {
         Command::Get { id } => get(&id, dir),
         Command::Wait { ids, any, timeout } => wait(&ids, any, timeout, dir),
         Command::Drop { id } => drop_question(&id, dir),
-        Command::Instructions => {
-            print!("{AGENT_INSTRUCTIONS}");
-            Ok(())
-        }
+        Command::Instructions => out(AGENT_INSTRUCTIONS.trim_end()),
         Command::Statusline { command } => {
             let code = usage::statusline(&command);
             if code != 0 {
@@ -136,11 +134,7 @@ fn ask(file: Option<PathBuf>, dir: Option<&Path>) -> Result<(), Failure> {
         StoreError::Invalid(message) => Failure::new(2, format!("invalid question: {message}")),
         other => Failure::new(1, other.to_string()),
     })?;
-    println!(
-        "{}",
-        serde_json::json!({ "id": question.id, "status": question.status })
-    );
-    Ok(())
+    out(serde_json::json!({ "id": question.id, "status": question.status }))
 }
 
 fn list(status: Option<Status>, dir: Option<&Path>) -> Result<(), Failure> {
@@ -152,16 +146,12 @@ fn list(status: Option<Status>, dir: Option<&Path>) -> Result<(), Failure> {
             Err(e) => eprintln!("quey: skipping {}: {}", e.path.display(), e.message),
         }
     }
-    println!("{}", serde_json::to_string_pretty(&questions)?);
-    Ok(())
+    out(serde_json::to_string_pretty(&questions)?)
 }
 
 fn get(id: &str, dir: Option<&Path>) -> Result<(), Failure> {
     match Store::resolve(dir)?.get(id) {
-        Ok(question) => {
-            println!("{}", serde_json::to_string_pretty(&question)?);
-            Ok(())
-        }
+        Ok(question) => out(serde_json::to_string_pretty(&question)?),
         Err(e) => Err(Failure::new(1, e.to_string())),
     }
 }
@@ -182,15 +172,13 @@ fn wait(
             .map_err(|e| Failure::new(1, e.to_string()))?;
         if any {
             if let Some(question) = questions.iter().find(|q| q.is_answered()) {
-                println!("{}", serde_json::to_string_pretty(question)?);
-                return Ok(());
+                return out(serde_json::to_string_pretty(question)?);
             }
         } else if questions.iter().all(Question::is_answered) {
-            match questions.as_slice() {
-                [question] => println!("{}", serde_json::to_string_pretty(question)?),
-                all => println!("{}", serde_json::to_string_pretty(all)?),
-            }
-            return Ok(());
+            return match questions.as_slice() {
+                [question] => out(serde_json::to_string_pretty(question)?),
+                all => out(serde_json::to_string_pretty(all)?),
+            };
         }
         let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
         if left == Some(Duration::ZERO) {
@@ -210,10 +198,18 @@ fn wait(
 
 fn drop_question(id: &str, dir: Option<&Path>) -> Result<(), Failure> {
     match Store::resolve(dir)?.drop_posed(id) {
-        Ok(()) => {
-            println!("{}", serde_json::json!({ "id": id, "status": "dropped" }));
-            Ok(())
-        }
+        Ok(()) => out(serde_json::json!({ "id": id, "status": "dropped" })),
         Err(e) => Err(Failure::new(1, e.to_string())),
+    }
+}
+
+/// Writes `text` and a newline to stdout. A reader that has gone away, as with
+/// `quey list | head`, ends the command quietly instead of with a panic.
+fn out(text: impl Display) -> Result<(), Failure> {
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(e) => Err(Failure::new(1, format!("cannot write output: {e}"))),
     }
 }

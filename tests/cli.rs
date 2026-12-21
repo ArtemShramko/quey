@@ -416,3 +416,38 @@ fn queue_root_discovers_ancestor_and_respects_flag_and_env() {
     assert!(err.contains("no such directory"), "{err}");
     assert!(!typo.exists());
 }
+
+#[test]
+fn a_reader_that_stops_early_ends_list_quietly() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path());
+    for _ in 0..300 {
+        store
+            .create(serde_json::from_str(WITH_OPTIONS).unwrap())
+            .unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_quey"))
+        .arg("list")
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env_remove("QUEY_DIR")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0; 16];
+    std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut first).unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn the_tui_refuses_to_start_without_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(dir.path(), &[], None);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("needs a terminal"), "{err}");
+}

@@ -3,7 +3,7 @@
 mod app;
 mod ui;
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,10 @@ const TICK: Duration = Duration::from_secs(1);
 const SESSIONS_TICK: Duration = Duration::from_secs(2);
 
 pub fn run(dir: Option<&Path>) -> io::Result<()> {
+    if !io::stdout().is_terminal() {
+        let message = "the TUI needs a terminal; agents use quey ask, list, get and wait";
+        return Err(io::Error::other(message));
+    }
     let mut app = App::new(Store::resolve(dir)?);
     // `ratatui::init` also installs a panic hook that restores the terminal.
     let mut terminal = ratatui::init();
