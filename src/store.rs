@@ -80,17 +80,27 @@ impl Store {
             return Ok(Self::open(root));
         }
         let cwd = std::env::current_dir()?;
-        Ok(Self::discover(&cwd, std::env::home_dir().as_deref()))
+        Self::discover(&cwd, std::env::home_dir().as_deref())
     }
 
     /// Walks up from `cwd` to the nearest existing `.quey/questions`, stopping
     /// before `home` (where `~/.quey/usage/` lives). Falls back to `cwd`.
-    pub fn discover(cwd: &Path, home: Option<&Path>) -> Store {
+    pub fn discover(cwd: &Path, home: Option<&Path>) -> io::Result<Store> {
         let home = home.map(canonical);
         let mut cur = canonical(cwd);
         loop {
-            if cur.join(QUEUE_DIR).join(QUESTIONS_DIR).is_dir() {
-                return Self::open(cur);
+            // An inaccessible inner queue must never redirect a write to its parent.
+            let path = cur.join(QUEUE_DIR).join(QUESTIONS_DIR);
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => return Ok(Self::open(cur)),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        path.display().to_string(),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             if home.as_deref() == Some(cur.as_path()) {
                 break;
@@ -103,7 +113,7 @@ impl Store {
             }
             cur = parent.to_path_buf();
         }
-        Self::open(cwd)
+        Ok(Self::open(cwd))
     }
 
     /// Queue under `root`. Nothing is created until the first `create`.
@@ -164,10 +174,10 @@ impl Store {
         if self.get(id)?.is_answered() {
             return Err(StoreError::AlreadyAnswered(id.to_string()));
         }
-        OpenOptions::new()
-            .write(true)
-            .open(self.path_for(id))?
-            .set_len(0)?;
+        // Replace the directory entry so a linked copy keeps its contents.
+        tempfile::NamedTempFile::new_in(&self.dir)?
+            .persist(self.path_for(id))
+            .map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -185,7 +195,7 @@ impl Store {
         if bytes.is_empty() {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        Ok(serde_json::from_slice(&bytes)?)
+        decode(&bytes, id)
     }
 
     /// Records the human's answer. A question is answered once.
@@ -285,6 +295,18 @@ impl Store {
     }
 }
 
+/// The TUI identifies a row by its stored id. Never let a renamed file
+/// redirect an answer to the question in another row.
+fn decode(bytes: &[u8], id: &str) -> Result<Question, StoreError> {
+    let question: Question = serde_json::from_slice(bytes)?;
+    if question.id != id {
+        return Err(StoreError::Invalid(format!(
+            "question id does not match {id}.json"
+        )));
+    }
+    Ok(question)
+}
+
 /// `None` for a zero-length file: a reservation or a dropped question.
 fn load(path: &Path) -> Option<Loaded> {
     let bytes = match fs::read(path) {
@@ -300,7 +322,7 @@ fn load(path: &Path) -> Option<Loaded> {
         return None;
     }
     Some(
-        serde_json::from_slice::<Question>(&bytes).map_err(|e| LoadError {
+        decode(&bytes, path.file_stem()?.to_str()?).map_err(|e| LoadError {
             path: path.to_path_buf(),
             message: e.to_string(),
         }),
@@ -445,6 +467,27 @@ mod tests {
     }
 
     #[test]
+    fn a_mismatched_id_cannot_redirect_a_queue_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let q = store.create(new_question("original")).unwrap();
+        fs::copy(store.path_for(&q.id), store.path_for("q0002")).unwrap();
+        assert!(store.list().unwrap()[1].is_err());
+        assert!(store.drop_posed("q0002").is_err());
+        assert!(
+            store
+                .answer(
+                    "q0002",
+                    Answer::FreeText {
+                        text: "wrong".into()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(store.get(&q.id).unwrap(), q);
+    }
+
+    #[test]
     fn get_rejects_unknown_and_unsafe_ids() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path());
@@ -468,9 +511,19 @@ mod tests {
         fs::create_dir_all(home.join(".quey/questions")).unwrap();
         Store::open(&project).create(new_question("a")).unwrap();
 
-        assert_eq!(Store::discover(&nested, Some(&home)).root(), project);
-        assert_eq!(Store::discover(&sibling, Some(&home)).root(), sibling);
-        assert_eq!(Store::discover(&home, Some(&home)).root(), home);
+        assert_eq!(
+            Store::discover(&nested, Some(&home)).unwrap().root(),
+            project
+        );
+        assert_eq!(
+            Store::discover(&sibling, Some(&home)).unwrap().root(),
+            sibling
+        );
+        assert_eq!(Store::discover(&home, Some(&home)).unwrap().root(), home);
+
+        fs::create_dir(nested.join(".quey")).unwrap();
+        fs::write(nested.join(".quey/questions"), b"broken queue").unwrap();
+        assert!(Store::discover(&nested, Some(&home)).is_err());
     }
 
     #[test]
@@ -518,6 +571,18 @@ mod tests {
         }
         let text = "ok".to_string();
         store.answer(&id, Answer::FreeText { text }).unwrap();
+    }
+
+    #[test]
+    fn dropping_does_not_truncate_a_linked_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let q = store.create(new_question("keep")).unwrap();
+        let copy = dir.path().join("backup.json");
+        fs::hard_link(store.path_for(&q.id), &copy).unwrap();
+        store.drop_posed(&q.id).unwrap();
+        assert!(fs::metadata(copy).unwrap().len() > 0);
+        assert_eq!(fs::metadata(store.path_for(&q.id)).unwrap().len(), 0);
     }
 
     #[test]

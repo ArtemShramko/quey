@@ -163,7 +163,8 @@ fn wait(
     dir: Option<&Path>,
 ) -> Result<(), Failure> {
     let store = Store::resolve(dir)?;
-    let deadline = timeout.map(|secs| Instant::now() + Duration::from_secs(secs));
+    let started = Instant::now();
+    let timeout = timeout.map(Duration::from_secs);
     loop {
         let questions = ids
             .iter()
@@ -180,7 +181,7 @@ fn wait(
                 all => out(serde_json::to_string_pretty(all)?),
             };
         }
-        let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+        let left = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
         if left == Some(Duration::ZERO) {
             let pending: Vec<&str> = questions
                 .iter()
