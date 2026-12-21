@@ -144,6 +144,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
         KeyCode::PageDown => app.page_sessions(1),
         KeyCode::PageUp => app.page_sessions(-1),
+        KeyCode::Char('J') if app.focus == Focus::Options => app.scroll_option(5),
+        KeyCode::Char('K') if app.focus == Focus::Options => app.scroll_option(-5),
         KeyCode::Char('J') => app.scroll_question(5),
         KeyCode::Char('K') => app.scroll_question(-5),
         KeyCode::Char('g') => app.scroll_question_to(0),

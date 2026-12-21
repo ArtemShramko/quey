@@ -32,7 +32,7 @@ The queue lives in `<root>/.quey/questions/`, one JSON file per question. `quey`
 | f | filter: posed (default), answered, all |
 | c | show or hide the agent's context notes |
 | r | reload now (the list also refreshes every second) |
-| J / K, g / G | scroll a long question (up to 5 lines, top, bottom) |
+| J / K, g / G | scroll a long question (up to 5 lines, top, bottom); with the options focused, J / K scroll an option that does not fit |
 | [ / ] | scroll a long context block |
 | PgUp / PgDn | select a session in the Sessions pane; press again to move |
 | Enter, on a session | bring that session's terminal to the front |

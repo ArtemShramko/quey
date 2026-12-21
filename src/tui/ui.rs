@@ -301,10 +301,24 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         );
     }
     let rows = usize::from(options_area.height.saturating_sub(2));
-    let options = options
-        .into_iter()
-        .map(|option| fit(option, rows, &question.id))
-        .collect();
+    let open = !question.is_answered();
+    let other = if open {
+        "   cut: choose it, then J/K"
+    } else {
+        &format!("   cut: quey get {} shows all", question.id)
+    };
+    let chosen = (open && app.focus == Focus::Options).then_some(app.option_selected);
+    let mut items = Vec::with_capacity(options.len());
+    for (i, option) in options.into_iter().enumerate() {
+        let skip = (chosen == Some(i)).then(|| usize::from(app.option_offset()));
+        let (item, skip) = fit(option, rows, skip, other);
+        if chosen == Some(i) {
+            app.option_scroll = (app.current_id(), i, skip as u16);
+        }
+        items.push(item);
+    }
+    app.option_rows = rows.saturating_sub(2).max(1) as u16;
+    let options = items;
     draw_options(frame, app, question.is_answered(), options, options_area);
 }
 
@@ -321,16 +335,31 @@ fn answer_may_overflow(text: &str, area: Rect) -> bool {
 }
 
 /// A `List` draws nothing for an item taller than its area, so a taller option
-/// is cut and says where the rest is.
-fn fit<'a>(mut option: Text<'a>, rows: usize, id: &str) -> ListItem<'a> {
-    if option.height() > rows {
-        option.lines.truncate(rows.max(2) - 1);
-        if rows > 1 {
-            let rest = format!("   cut: quey get {id} shows all");
-            option.lines.push(Line::from(rest.yellow()));
-        }
+/// keeps its first line and a notice. The option being chosen (`skip` is set)
+/// shows the lines from `skip` on, which J/K move; the others show `other`.
+/// Returns the item and the `skip` it used.
+fn fit<'a>(
+    mut option: Text<'a>,
+    rows: usize,
+    skip: Option<usize>,
+    other: &str,
+) -> (ListItem<'a>, usize) {
+    if option.height() <= rows {
+        return (ListItem::new(option), 0);
     }
-    ListItem::new(option)
+    let shown = rows.saturating_sub(2);
+    let rest = option.lines.split_off(1);
+    let from = skip.map_or(0, |skip| skip.min(rest.len() - shown));
+    let below = rest.len() - shown - from;
+    option.lines.extend(rest.into_iter().skip(from).take(shown));
+    if rows > 1 {
+        let notice = match skip {
+            Some(_) => format!("   J/K: {from} lines above, {below} below"),
+            None => other.to_string(),
+        };
+        option.lines.push(Line::from(notice.yellow()));
+    }
+    (ListItem::new(option), from)
 }
 
 fn option_items(question: &Question, width: u16) -> Vec<Text<'_>> {
@@ -387,7 +416,10 @@ fn draw_options(
     } else {
         " Options: Tab or Enter to choose "
     };
-    let mut list = List::new(items).block(Block::bordered().title(title));
+    let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    let mut list = List::new(items);
     if answered {
         app.options_state.select(None);
     } else {
@@ -399,7 +431,20 @@ fn draw_options(
         list = list.highlight_style(highlight).highlight_symbol("> ");
         app.options_state.select(Some(app.option_selected));
     }
-    frame.render_stateful_widget(list, area, &mut app.options_state);
+    frame.render_stateful_widget(list, inner, &mut app.options_state);
+    // A List draws whole items only, so say how many it left out.
+    let mut room = usize::from(inner.height);
+    let shown = heights[app.options_state.offset().min(heights.len())..]
+        .iter()
+        .take_while(|height| room.checked_sub(**height).map(|left| room = left).is_some())
+        .count();
+    let hidden = heights.len() - shown;
+    let block = if hidden > 0 && !answered {
+        block.title(Line::from(format!(" {hidden} more ")).right_aligned())
+    } else {
+        block
+    };
+    frame.render_widget(block, area);
 }
 
 fn push_bullet<'a>(
@@ -955,9 +1000,91 @@ mod tests {
                     let tiny = screen_rows(&mut app, 40, 12).join("\n");
                     assert!(tiny.contains(label), "{tiny}");
                     let cut = bullet_words == 120 && selected < 2;
-                    assert!(!cut || screen.contains("cut: quey get q0001"), "{case}");
+                    assert!(!cut || screen.contains("J/K: 0 lines above"), "{case}");
                 }
             }
         }
+    }
+
+    fn option(label: &str, pros: Vec<String>) -> crate::model::ChoiceOption {
+        crate::model::ChoiceOption {
+            label: label.into(),
+            pros,
+            cons: vec!["a con".into(), "another con".into()],
+        }
+    }
+
+    #[test]
+    fn options_left_out_of_the_pane_are_counted() {
+        use crate::model::NewQuestion;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path());
+        let pros = vec!["a pro".to_string(), "another pro".to_string()];
+        store
+            .create(NewQuestion {
+                context: "c".into(),
+                question: "Which store?\nIt holds the queue.".into(),
+                options: ["Postgres", "SQLite", "Redis"]
+                    .map(|label| option(label, pros.clone()))
+                    .into(),
+            })
+            .unwrap();
+        let mut app = super::App::new(store);
+        let screen = screen_rows(&mut app, 80, 24).join("\n");
+        assert!(!screen.contains("3. Redis"), "{screen}");
+        assert!(screen.contains(" 2 more "), "{screen}");
+        app.toggle_focus();
+        app.move_selection(3);
+        let screen = screen_rows(&mut app, 80, 24).join("\n");
+        assert!(screen.contains("4. Free text"), "{screen}");
+        assert!(
+            screen.contains(" 1 more "),
+            "option 1 is now above: {screen}"
+        );
+    }
+
+    #[test]
+    fn j_and_k_scroll_through_a_cut_option() {
+        use crate::model::NewQuestion;
+        use crate::tui::{Event, KeyCode, KeyEvent, KeyModifiers, handle_event};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path());
+        let pros = (10..60).map(|i| format!("pro{i}")).collect();
+        store
+            .create(NewQuestion {
+                context: "c".into(),
+                question: "Go?".into(),
+                options: vec![option("Tall", pros)],
+            })
+            .unwrap();
+        let mut app = super::App::new(store);
+        let press = |app: &mut super::App, c| {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            handle_event(app, Event::Key(key));
+        };
+        let first = screen_rows(&mut app, 80, 24).join("\n");
+        assert!(first.contains("cut: choose it, then J/K"), "{first}");
+        app.toggle_focus();
+        let mut seen = String::new();
+        for _ in 0..20 {
+            seen += &screen_rows(&mut app, 80, 24).join("\n");
+            press(&mut app, 'J');
+        }
+        for i in 10..60 {
+            assert!(seen.contains(&format!("pro{i}")), "pro{i}");
+        }
+        assert!(seen.contains("another con"));
+        assert!(seen.contains(" 0 below"));
+        for _ in 0..20 {
+            press(&mut app, 'K');
+        }
+        let top = screen_rows(&mut app, 80, 24).join("\n");
+        assert!(top.contains("J/K: 0 lines above"), "{top}");
+        assert_eq!(
+            app.question_scroll, 0,
+            "J/K moved the option, not the question"
+        );
     }
 }

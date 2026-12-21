@@ -76,6 +76,10 @@ pub struct App {
     /// never exceeds them, so no line is skipped.
     pub question_rows: u16,
     pub context_rows: u16,
+    /// Lines scrolled into a cut option: `(question id, option, offset)`.
+    pub option_scroll: (Option<String>, usize, u16),
+    /// Lines of the selected option drawn at once.
+    pub option_rows: u16,
     pub status_line: Option<String>,
     pub should_quit: bool,
     pub questions_state: ListState,
@@ -108,6 +112,8 @@ impl App {
             context_scroll: 0,
             question_rows: u16::MAX,
             context_rows: u16::MAX,
+            option_scroll: (None, 0, 0),
+            option_rows: u16::MAX,
             status_line: None,
             should_quit: false,
             questions_state: ListState::default(),
@@ -286,6 +292,22 @@ impl App {
     /// Scrolls the question text; the renderer clamps the offset to the text.
     pub fn scroll_question(&mut self, delta: i32) {
         self.question_scroll = shift_u16(self.question_scroll, delta, self.question_rows);
+    }
+
+    /// How far the selected option is scrolled; 0 once another is selected.
+    pub fn option_offset(&self) -> u16 {
+        let (id, option, offset) = &self.option_scroll;
+        if *id == self.current_id() && *option == self.option_selected {
+            *offset
+        } else {
+            0
+        }
+    }
+
+    /// Scrolls a cut option while the options have focus.
+    pub fn scroll_option(&mut self, delta: i32) {
+        let offset = shift_u16(self.option_offset(), delta, self.option_rows);
+        self.option_scroll = (self.current_id(), self.option_selected, offset);
     }
 
     pub fn scroll_question_to(&mut self, line: u16) {
