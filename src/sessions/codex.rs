@@ -38,6 +38,8 @@ pub(crate) struct Cache {
     tails: HashMap<PathBuf, Tail>,
     /// The process each thread was last shown for, and the scan time.
     owners: HashMap<PathBuf, (u32, u64)>,
+    /// The last scan at which each process shared its folder with another.
+    peered: HashMap<u32, u64>,
 }
 
 #[derive(Clone)]
@@ -106,18 +108,22 @@ pub(crate) fn sessions(
             // there a thread goes to the only one that had just started when
             // it was created. A row that stays unmatched shows no state.
             let exec = is_exec(process);
-            let peers: Vec<u64> = live
+            let peers: Vec<&Proc> = live
                 .iter()
                 .filter(|(p, h, c)| {
                     p.pid != process.pid && is_exec(p) == exec && (h, c) == home_cwd
                 })
-                .map(|(p, ..)| p.start_time)
+                .map(|(p, ..)| *p)
                 .collect();
             let opened =
                 |at: u64, meta: &Meta| (at..at + THREAD_START_SECS).contains(&meta.created);
             if !peers.is_empty() {
                 session.state = State::Other(String::new());
+                cache.peered.insert(process.pid, now);
             }
+            // Once alone, a session takes no thread made while it had company
+            // unless it was shown for it: that one may be a peer's.
+            let alone_since = cache.peered.get(&process.pid).copied();
             let listing = listings
                 .entry(codex_home.clone())
                 .or_insert_with(|| list_rollouts(&codex_home.join("sessions")));
@@ -128,20 +134,29 @@ pub(crate) fn sessions(
                 .filter(|rollout| {
                     rollout.modified + MTIME_SLACK_SECS >= start
                         // Shown for another process since this one started:
-                        // theirs, even after they exit.
-                        && owner(cache, rollout).is_none_or(|(pid, seen)| pid == process.pid || seen < start)
+                        // theirs, even after they exit. A live peer's claim is
+                        // settled by the start times below instead.
+                        && owner(cache, rollout).is_none_or(|(pid, seen)| {
+                            pid == process.pid || seen < start || peers.iter().any(|p| p.pid == pid)
+                        })
                         && cache.meta(&rollout.path).is_some_and(|meta| {
+                            let own = owner(cache, rollout).is_some_and(|(pid, _)| pid == process.pid);
                             meta.cli
                                 && meta.exec == exec
                                 && meta.cwd == *cwd
-                                && (peers.is_empty()
-                                    || opened(start, &meta)
-                                        && !peers.iter().any(|at| opened(*at, &meta)))
+                                && if peers.is_empty() {
+                                    own || alone_since.is_none_or(|at| meta.created >= at)
+                                } else {
+                                    opened(start, &meta)
+                                        && !peers.iter().any(|p| opened(p.start_time, &meta))
+                                }
                         })
                 })
                 .collect();
             // Alone, a session follows its newest thread. Beside others, it
             // keeps the thread it had, or takes the only one it can have made.
+            // A /new in its first 15 s looks like a peer's /new there, so it
+            // keeps the thread it had then too.
             let found = if peers.is_empty() {
                 candidates.first().copied()
             } else {
@@ -183,11 +198,9 @@ pub(crate) fn sessions(
 }
 
 fn is_exec(process: &Proc) -> bool {
-    process
-        .args
-        .iter()
-        .skip(1)
-        .any(|arg| arg == "exec" || arg == "e")
+    // `e` is the alias, and only means exec as the first argument.
+    process.args.iter().skip(1).any(|arg| arg == "exec")
+        || process.args.get(1).is_some_and(|arg| arg == "e")
 }
 
 fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
@@ -703,6 +716,44 @@ mod tests {
         assert_eq!(scan(&with_3)[1], named(3, "cccccccc", State::Idle));
         f.thread("dddddddd-4444", 5, 0, &[STARTED]);
         assert_eq!(scan(&with_3)[1], named(3, "cccccccc", State::Idle));
+    }
+
+    #[test]
+    fn a_survivor_takes_neither_a_peers_new_thread_nor_one_seen_before_the_peer() {
+        let f = fixture();
+        let mut cache = Cache::default();
+        let mut names = |procs: &[Proc]| {
+            let rows = sessions(procs, &f.root, None, &mut cache, f.now);
+            rows.into_iter()
+                .map(|s| (s.pid, s.name))
+                .collect::<Vec<_>>()
+        };
+        let named = |pid, name: &str| (pid, name.to_string());
+        // Session 2's thread is listed before session 2 is in the process table.
+        f.thread("aaaaaaaa-1111", 99, 30, &[STARTED, COMPLETE]);
+        f.thread("bbbbbbbb-2222", 39, 1, &[STARTED]);
+        let both = [f.process(1, 100), f.process(2, 40)];
+        names(&both[..1]);
+        let pair = vec![named(1, "aaaaaaaa"), named(2, "bbbbbbbb")];
+        assert_eq!(names(&both), pair);
+        // Session 2 runs /new after its first 15 s, then exits.
+        f.thread("cccccccc-3333", 10, 0, &[STARTED]);
+        assert_eq!(names(&both), pair);
+        assert_eq!(names(&both[..1]), vec![named(1, "aaaaaaaa")]);
+        // A /new by session 1 once it is alone is followed.
+        f.thread("dddddddd-4444", 0, 0, &[STARTED]);
+        assert_eq!(names(&both[..1]), vec![named(1, "dddddddd")]);
+    }
+
+    #[test]
+    fn a_profile_named_e_is_not_an_exec_run() {
+        let f = fixture();
+        f.rollout("aaaaaaaa-1111", 10, &[STARTED]);
+        let profile = Proc {
+            args: vec!["codex".into(), "-p".into(), "e".into()],
+            ..f.process(1, 60)
+        };
+        assert_eq!(f.scan(&[profile])[0].name, "aaaaaaaa");
     }
 
     #[test]
