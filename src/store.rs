@@ -66,11 +66,6 @@ pub struct Store {
 }
 
 impl Store {
-    /// Queue under the current working directory.
-    pub fn open_cwd() -> io::Result<Store> {
-        Ok(Self::open(std::env::current_dir()?))
-    }
-
     /// Resolves the queue root: explicit `-C`/`--dir`, else `QUEY_DIR`, else
     /// the nearest ancestor containing `.quey/questions` (stopping before
     /// `$HOME`), else the current working directory. An explicit root must
@@ -327,7 +322,8 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn canonical(path: &Path) -> PathBuf {
+/// Resolves symlinks; a path that cannot be resolved is used as written.
+pub(crate) fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 

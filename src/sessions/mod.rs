@@ -224,10 +224,7 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Resolves symlinks; a path that cannot be resolved is used as written.
-pub(crate) fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
+pub(crate) use crate::store::canonical;
 
 /// True when `path` is `root` or below it. `root` must be canonical.
 pub(crate) fn in_folder(root: &Path, path: &Path) -> bool {
