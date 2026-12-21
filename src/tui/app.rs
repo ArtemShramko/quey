@@ -156,10 +156,13 @@ impl App {
             self.selected = pos;
         }
         self.clamp();
-        if self.current_id() != current_id || !self.current_is_open() {
-            self.option_selected = 0;
+        let moved = self.current_id() != current_id;
+        if moved {
             self.question_scroll = 0;
             self.context_scroll = 0;
+        }
+        if moved || !self.current_is_open() {
+            self.option_selected = 0;
             if self.focus == Focus::Options {
                 self.focus = Focus::Questions;
             }
@@ -800,6 +803,20 @@ mod tests {
         assert!(matches!(&app.mode, Mode::FreeText { buffer, .. } if buffer == "draft"));
         assert!(app.status_line.as_deref().unwrap().contains("q0002"));
         assert!(!agent.get("q0003").unwrap().is_answered());
+    }
+
+    #[test]
+    fn reloads_keep_the_scroll_of_an_answered_question() {
+        let (_dir, store) = store_with(1);
+        let mut app = App::new(store);
+        app.activate();
+        app.activate(); // answers q0001
+        app.cycle_filter(); // answered
+        app.scroll_question(5);
+        app.toggle_context();
+        app.scroll_context(3);
+        app.reload();
+        assert_eq!((app.question_scroll, app.context_scroll), (5, 3));
     }
 
     #[test]
