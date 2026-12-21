@@ -315,9 +315,9 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         let scroll = chosen == Some(i) && option.height() > rows && rows > 2;
         let skip = scroll.then(|| usize::from(app.option_offset()));
         let (item, skip) = fit(option, rows, skip, other);
-        if scroll {
+        if chosen == Some(i) {
             app.option_scroll = (app.current_id(), i, skip as u16);
-            app.option_cut = true;
+            app.option_cut = scroll;
         }
         items.push(item);
     }
@@ -453,7 +453,8 @@ fn draw_options(
         .take_while(|height| room.checked_sub(**height).map(|left| room = left).is_some())
         .count();
     let hidden = heights.len() - shown;
-    let block = if hidden > 0 && !answered {
+    // A block one row tall has its top and bottom border on the same row.
+    let block = if hidden > 0 && !answered && area.height >= 2 {
         block.title_bottom(Line::from(format!(" {hidden} more ")).right_aligned())
     } else {
         block
@@ -1099,6 +1100,16 @@ mod tests {
         assert_eq!(
             app.question_scroll, 0,
             "J/K moved the option, not the question"
+        );
+
+        press(&mut app, 'J');
+        app.move_selection(1); // Free text, which fits
+        screen_rows(&mut app, 80, 24);
+        app.move_selection(-1);
+        let back = screen_rows(&mut app, 80, 24).join("\n");
+        assert!(
+            back.contains("J/K: 0 lines above"),
+            "the option opens at its top: {back}"
         );
     }
 
