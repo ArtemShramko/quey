@@ -178,7 +178,10 @@ fn read(dir: &Path, process: &Proc) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-/// One window per quota bucket that has not reset, in bucket order.
+/// One window per quota bucket that is in use and has not reset, in bucket
+/// order. A bucket nothing has used yet, such as third-party models nobody
+/// picked, says nothing. Workspace plans have no reset times, so use is told
+/// by the fraction left, not by a reset time.
 fn windows(quota: &Value, now: u64) -> Vec<Window> {
     let Some(buckets) = quota.as_object() else {
         return Vec::new();
@@ -192,13 +195,19 @@ fn windows(quota: &Value, now: u64) -> Vec<Window> {
                 .and_then(Value::as_str)
                 .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
                 .map(|time| time.timestamp());
-            if reset.is_some_and(|at| at <= now as i64) {
+            if remaining >= 1.0 || reset.is_some_and(|at| at <= now as i64) {
                 return None;
             }
             Some((id, (1.0 - remaining).clamp(0.0, 1.0) * 100.0))
         })
         .collect();
-    let several = live.len() > 1;
+    let group = |id: &str| {
+        id.rsplit_once('-')
+            .map_or("", |(group, _)| group)
+            .to_string()
+    };
+    let groups: std::collections::HashSet<String> = live.iter().map(|(id, _)| group(id)).collect();
+    let several = groups.len() > 1;
     live.into_iter()
         .map(|(id, used_percent)| Window {
             label: bucket_label(id, several),
@@ -207,8 +216,8 @@ fn windows(quota: &Value, now: u64) -> Vec<Window> {
         .collect()
 }
 
-/// `gemini-weekly` is `7d`, or `gemini 7d` when there are several buckets to
-/// tell apart.
+/// `gemini-weekly` is `7d`, or `gemini 7d` when buckets of several groups
+/// are shown.
 fn bucket_label(id: &str, with_group: bool) -> String {
     let (group, period) = id.rsplit_once('-').unwrap_or(("", id));
     let period = match period {
@@ -517,6 +526,33 @@ mod tests {
             labels,
             vec![("claude 7d".to_string(), 50), ("gemini 1d".to_string(), 10)]
         );
+    }
+
+    #[test]
+    fn unused_buckets_are_left_out_and_one_group_needs_no_name() {
+        let f = fixture();
+        let quota = json!({ "quota": {
+            "3p-5h": { "remaining_fraction": 1 },
+            "3p-weekly": { "remaining_fraction": 1 },
+            "gemini-5h": { "remaining_fraction": 0.4740386, "reset_time": FAR },
+            "gemini-weekly": { "remaining_fraction": 0.57313865, "reset_time": FAR },
+        }});
+        f.report(1, payload("idle", quota));
+        // Workspace plans have no reset times; a used bucket still shows.
+        let workspace = json!({ "quota": {
+            "teams-daily": { "remaining_fraction": 0.8 },
+            "3p-daily": { "remaining_fraction": 1 },
+        }});
+        f.report(2, payload("idle", workspace));
+        let rows = f.scan(&[f.process(1), f.process(2)]);
+        let shown = |row: &Session| {
+            let windows = row.usage.iter();
+            windows
+                .map(|w| format!("{} {:.0}%", w.label, w.used_percent))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&rows[0]), ["5h 53%", "7d 43%"]);
+        assert_eq!(shown(&rows[1]), ["1d 20%"]);
     }
 
     #[test]
