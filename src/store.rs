@@ -13,6 +13,8 @@ use crate::model::{Answer, NewQuestion, Question, Status};
 
 pub const QUEUE_DIR: &str = ".quey";
 pub const QUESTIONS_DIR: &str = "questions";
+/// Taken by `answer` and `drop`. Not a question file, so listings skip it.
+const LOCK_FILE: &str = ".lock";
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -163,14 +165,14 @@ impl Store {
     /// Empties an unanswered question's file, so its id is never used again.
     /// Refuses if already answered.
     pub fn drop_posed(&self, id: &str) -> Result<(), StoreError> {
-        self.get(id)?;
-        // Opened before the check: an answer renamed into place after it is a
-        // different file, which `set_len` does not touch.
-        let file = OpenOptions::new().write(true).open(self.path_for(id))?;
+        let _lock = self.lock(id)?;
         if self.get(id)?.is_answered() {
             return Err(StoreError::AlreadyAnswered(id.to_string()));
         }
-        file.set_len(0)?;
+        OpenOptions::new()
+            .write(true)
+            .open(self.path_for(id))?
+            .set_len(0)?;
         Ok(())
     }
 
@@ -193,6 +195,7 @@ impl Store {
 
     /// Records the human's answer. A question is answered once.
     pub fn answer(&self, id: &str, answer: Answer) -> Result<Question, StoreError> {
+        let _lock = self.lock(id)?;
         let mut question = self.get(id)?;
         if question.status == Status::Answered {
             return Err(StoreError::AlreadyAnswered(id.to_string()));
@@ -210,6 +213,25 @@ impl Store {
         question.status = Status::Answered;
         self.write_atomic(&question)?;
         Ok(question)
+    }
+
+    /// Holds the queue's lock until dropped, so two writers cannot both find
+    /// `id` posed and both write it.
+    fn lock(&self, id: &str) -> Result<File, StoreError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(LOCK_FILE));
+        let file = match file {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::NotFound(id.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        file.lock()?;
+        Ok(file)
     }
 
     fn path_for(&self, id: &str) -> PathBuf {
