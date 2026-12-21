@@ -5,12 +5,12 @@ description: Hand a decision to the human without stopping work. Post the questi
 
 # quey
 
-The human answers in a terminal UI (`quey`) whenever they like. You never wait on them and never edit the queue files.
+The human answers in a terminal UI (`quey`) whenever they like. You never edit the queue files.
 
 ## Rules
 
 - One decision per question. Never bundle several choices into one.
-- Run every command from the project root. The queue is `./.quey/questions/`.
+- `quey` walks up to the nearest existing `.quey/questions/` (stopping before `$HOME`). Post the first question from the project root; later commands find that queue from any subfolder. Pass `-C <dir>` or set `QUEY_DIR` to target a specific root.
 - Every option needs `label`, `pros` and `cons`, each list with at least one item. Pros and cons are what the human decides on, so they must be specific to this choice.
 - `context` is for you and other agents: why you ask, what you ruled out, what each outcome changes. The human sees it only on request.
 - Free text is always available to the human. Do not add an "Other" option.
@@ -32,18 +32,21 @@ JSON
 
 Prints `{"id":"q0007","status":"posed"}`. Exit code 2 means the JSON was rejected; the message names the field. `options` may be empty when only free text makes sense.
 
-## Read the answer
+## Read, wait, or drop
 
 ```sh
 quey get q0007              # one question with its answer
+quey wait q0007             # block until answered and print JSON (--any, --timeout SECS)
 quey list --status posed    # still open
-quey list --status answered # everything answered
+quey drop q0007             # remove an obsolete unanswered question
 ```
 
-An answered question has `"status": "answered"` and `answer` is either `{"kind":"option","index":0,"label":"..."}` (`index` into your `options`) or `{"kind":"free_text","text":"..."}`. Answers do not change once given.
+Avoid dumping unfiltered `quey list` or `--status answered` directly into context on mature queues; pipe through `jq` if inspecting history.
+
+An answered question has `"status": "answered"` and `answer` is either `{"kind":"option","index":0,"label":"..."}` (`index` into your `options`) or `{"kind":"free_text","text":"..."}`. Answers do not change once given, and `quey drop` refuses already-answered questions.
 
 ## Keep working
 
-Post, then do everything that does not depend on the answer. Check `quey get` when you reach the point that needs it; never poll in a tight loop. A free-text answer that asks you something is answered with a new `quey ask`, not in chat.
+Post, then do everything that does not depend on the answer. Check `quey get` or block with `quey wait` when you reach the point that needs it; never poll in a tight loop. If an unanswered question becomes obsolete, remove it with `quey drop` instead of editing queue files. A free-text answer that asks you something is answered with a new `quey ask`, not in chat.
 
 Full reference: `quey instructions`.

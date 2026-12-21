@@ -2,7 +2,7 @@
 
 quey is a queue of decisions you hand to the human. You post a question, carry on with work that does not depend on it, and read the answer back later. The human answers in a terminal UI. You never edit the queue files yourself.
 
-The queue is `./.quey/questions/` in the current directory. Run every quey command from the project root so you and the human see the same queue.
+The queue is `<root>/.quey/questions/`. By default, `quey` walks up from the current directory to the nearest existing `.quey/questions/` (stopping before `$HOME`) and falls back to the current directory. Post the first question from the project root; later commands find that queue from any subfolder. Pass `-C <dir>` / `--dir <dir>` or set `QUEY_DIR` to target a specific root, which must exist.
 
 ## When to post
 
@@ -63,6 +63,24 @@ quey get q0001
 
 Prints the question. Exit code 1 if the id does not exist.
 
+Wait for one or more answers:
+
+```
+quey wait q0001
+quey wait --any q0001 q0002
+quey wait q0001 --timeout 300
+```
+
+Blocks until the question is answered (all listed ids by default, or the first with `--any`), then prints the answered question JSON (or a JSON array for multiple ids without `--any`). Exit code 3 if `--timeout` elapses first.
+
+Drop an obsolete unanswered question:
+
+```
+quey drop q0001
+```
+
+Removes the question only if its status is `posed`, printing `{"id":"q0001","status":"dropped"}`. The id is not used again. Refuses with exit code 1 if the question is already answered or does not exist.
+
 ## Reading the answer
 
 A question has `"status": "posed"` until the human answers it. Then `status` is `"answered"`, `answered_at` is set, and `answer` is one of:
@@ -89,8 +107,8 @@ A stored question looks like this:
 }
 ```
 
-Run `quey get <id>` when you reach the point where you need the answer. Do not poll in a tight loop. If you must wait, sleep at least 30 seconds between checks.
+Run `quey get <id>` or `quey wait <id>` when you reach the point where you need the answer. Never poll in a tight loop.
 
 ## Exit codes
 
-0 success. 1 not found or I/O error. 2 invalid question.
+0 success. 1 not found, already answered, or I/O error. 2 invalid question or invalid arguments. 3 wait timed out.
