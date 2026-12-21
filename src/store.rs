@@ -471,6 +471,34 @@ mod tests {
     }
 
     #[test]
+    fn two_writers_cannot_both_answer_or_drop_one_question() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..40 {
+            let store = Store::open(dir.path());
+            let id = store.create(new_question("a")).unwrap().id;
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let writers: Vec<_> = (0..2)
+                .map(|writer| {
+                    let (root, id, start) = (dir.path().to_path_buf(), id.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        let store = Store::open(root);
+                        start.wait();
+                        if round % 2 == 1 && writer == 1 {
+                            store.drop_posed(&id)
+                        } else {
+                            let text = format!("{writer}");
+                            store.answer(&id, Answer::FreeText { text }).map(|_| ())
+                        }
+                    })
+                })
+                .collect();
+            let done: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+            let saved = done.iter().filter(|r| r.is_ok()).count();
+            assert_eq!(saved, 1, "round {round}: {done:?}");
+        }
+    }
+
+    #[test]
     fn drop_removes_posed_and_refuses_answered() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path());
