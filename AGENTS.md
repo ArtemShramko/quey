@@ -111,4 +111,4 @@ Run `quey get <id>` or `quey wait <id>` when you reach the point where you need 
 
 ## Exit codes
 
-0 success. 1 not found, already answered, or I/O error. 2 invalid question. 3 wait timed out.
+0 success. 1 not found, already answered, or I/O error. 2 invalid question or invalid arguments. 3 wait timed out.

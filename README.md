@@ -5,7 +5,7 @@ A per-project Q&A queue between agents and you. Agents post questions with the C
 ## Build
 
 ```
-cargo install --path .
+cargo install --locked --path .
 ```
 
 or `cargo build --release` and put `target/release/quey` on your PATH.
