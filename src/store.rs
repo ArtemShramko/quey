@@ -211,19 +211,20 @@ impl Store {
     }
 
     /// Holds the queue's lock until dropped, so two writers cannot both find
-    /// `id` posed and both write it. Any open handle can hold the lock, so an
-    /// existing lock file is opened for reading, or else for writing.
+    /// `id` posed and both write it. A lock file this user cannot write, such
+    /// as one another user made, is opened for reading instead; NFS needs a
+    /// writable handle, so that is tried first.
     fn lock(&self, id: &str) -> Result<File, StoreError> {
         let path = self.dir.join(LOCK_FILE);
-        let file = File::open(&path).or_else(|e| match e.kind() {
-            io::ErrorKind::NotFound => OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path),
-            io::ErrorKind::PermissionDenied => OpenOptions::new().write(true).open(&path),
-            _ => Err(e),
-        });
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .or_else(|e| match e.kind() {
+                io::ErrorKind::PermissionDenied => File::open(&path),
+                _ => Err(e),
+            });
         let file = match file {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
