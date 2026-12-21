@@ -23,7 +23,7 @@ const SERVER_MODES: [&str; 5] = [
     "mcp",
 ];
 /// Options that take a value, so the value is not read as a subcommand.
-const VALUE_FLAGS: [&str; 14] = [
+const VALUE_FLAGS: [&str; 21] = [
     "-c",
     "--config",
     "-p",
@@ -38,6 +38,13 @@ const VALUE_FLAGS: [&str; 14] = [
     "--ask-for-approval",
     "-i",
     "--image",
+    "--add-dir",
+    "--enable",
+    "--disable",
+    "--env",
+    "--local-provider",
+    "--remote",
+    "--remote-auth-token-env",
 ];
 const FIRST_CHUNK: u64 = 64 * 1024;
 /// How far back a first read looks for usage once the turn state is known.
@@ -55,9 +62,9 @@ pub(crate) struct Cache {
     tails: HashMap<PathBuf, Tail>,
     /// The process each thread was last shown for, and the scan time.
     owners: HashMap<PathBuf, (u32, u64)>,
-    /// For each process that has shared its folder: `u64::MAX` while it
-    /// does, then the time of its first scan alone.
-    peered: HashMap<u32, u64>,
+    /// For each process (pid, start time) that has shared its folder:
+    /// `u64::MAX` while it does, then the time of its first scan alone.
+    peered: HashMap<(u32, u64), u64>,
 }
 
 #[derive(Clone)]
@@ -135,21 +142,23 @@ pub(crate) fn sessions(
                 .collect();
             let opened =
                 |at: u64, meta: &Meta| (at..at + THREAD_START_SECS).contains(&meta.created);
+            let listing = listings
+                .entry(codex_home.clone())
+                .or_insert_with(|| list_rollouts(&codex_home.join("sessions")));
+            let key = (process.pid, process.start_time);
             if !peers.is_empty() {
                 session.state = State::Other(String::new());
-                cache.peered.insert(process.pid, u64::MAX);
-            } else if let Some(at) = cache.peered.get_mut(&process.pid)
+                cache.peered.insert(key, u64::MAX);
+            } else if let Some(at) = cache.peered.get_mut(&key)
                 && *at == u64::MAX
             {
-                *at = now;
+                // Never before the newest write, in case file times run ahead.
+                *at = now.max(listing.first().map_or(0, |rollout| rollout.modified));
             }
             // Once alone, a session takes a thread made while it had company
             // only if it was shown for it or it wrote it since: an exited
             // peer cannot.
-            let alone_since = cache.peered.get(&process.pid).copied();
-            let listing = listings
-                .entry(codex_home.clone())
-                .or_insert_with(|| list_rollouts(&codex_home.join("sessions")));
+            let alone_since = cache.peered.get(&key).copied();
             let start = process.start_time;
             let owner = |cache: &Cache, rollout: &Rollout| cache.owners.get(&rollout.path).copied();
             let candidates: Vec<&Rollout> = listing
@@ -173,7 +182,7 @@ pub(crate) fn sessions(
                                             || rollout.modified > at + MTIME_SLACK_SECS
                                     })
                                 } else {
-                                    opened(start, &meta)
+                                    (own || opened(start, &meta))
                                         && !peers.iter().any(|p| opened(p.start_time, &meta))
                                 }
                         })
@@ -803,6 +812,62 @@ mod tests {
     }
 
     #[test]
+    fn a_session_with_a_peer_follows_a_thread_it_was_shown_for() {
+        let f = fixture();
+        let mut cache = Cache::default();
+        f.thread("aaaaaaaa-1111", 99, 60, &[STARTED, COMPLETE]);
+        let one = f.process(1, 100);
+        sessions(
+            std::slice::from_ref(&one),
+            &f.root,
+            None,
+            &mut cache,
+            f.now - 50,
+        );
+        f.thread("nnnnnnnn-2222", 45, 40, &[STARTED, COMPLETE]);
+        sessions(
+            std::slice::from_ref(&one),
+            &f.root,
+            None,
+            &mut cache,
+            f.now - 30,
+        );
+        // Session 3 opens; session 1 starts a turn in its /new thread.
+        f.thread("nnnnnnnn-2222", 45, 0, &[STARTED]);
+        let rows = sessions(&[one, f.process(3, 10)], &f.root, None, &mut cache, f.now);
+        assert_eq!(
+            (rows[0].name.as_str(), &rows[0].state),
+            ("nnnnnnnn", &State::Working)
+        );
+    }
+
+    #[test]
+    fn a_reused_pid_and_file_times_ahead_of_the_clock_change_nothing() {
+        let f = fixture();
+        let mut cache = Cache::default();
+        f.thread("aaaaaaaa-1111", 99, 60, &[STARTED, COMPLETE]);
+        f.thread("bbbbbbbb-2222", 39, 60, &[STARTED, COMPLETE]);
+        let both = [f.process(1, 100), f.process(2, 40)];
+        sessions(&both, &f.root, None, &mut cache, f.now - 30);
+        // Both exit. A new session gets pid 1 and finishes a turn before the next scan.
+        f.thread("dddddddd-4444", 9, 5, &[STARTED, COMPLETE]);
+        let reused = f.process(1, 10);
+        let rows = sessions(&[reused], &f.root, None, &mut cache, f.now);
+        assert_eq!(rows[0].name, "dddddddd");
+
+        // Peer 2 writes a thread at file time now and exits; the scan clock is 5 s behind.
+        let g = fixture();
+        let mut cache = Cache::default();
+        g.thread("aaaaaaaa-1111", 99, 60, &[STARTED, COMPLETE]);
+        g.thread("bbbbbbbb-2222", 39, 60, &[STARTED, COMPLETE]);
+        let both = [g.process(1, 100), g.process(2, 40)];
+        sessions(&both, &g.root, None, &mut cache, g.now - 30);
+        g.thread("xxxxxxxx-3333", 10, 0, &[STARTED]);
+        let rows = sessions(&both[..1], &g.root, None, &mut cache, g.now - 5);
+        assert_eq!(rows[0].name, "aaaaaaaa");
+    }
+
+    #[test]
     fn a_survivor_left_unmatched_shows_no_state() {
         let f = fixture();
         let mut cache = Cache::default();
@@ -827,6 +892,8 @@ mod tests {
         assert!(is_exec(&args(&["codex", "-m", "o3", "e"])));
         assert!(!is_exec(&args(&["codex", "-p", "e"])));
         assert!(!is_exec(&args(&["codex", "--profile", "e", "resume"])));
+        assert!(!is_exec(&args(&["codex", "--add-dir", "e"])));
+        assert!(!is_exec(&args(&["codex", "--remote", "e"])));
     }
 
     #[test]
