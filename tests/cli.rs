@@ -235,13 +235,14 @@ fn statusline_handles_an_antigravity_payload_based_on_parent_process() {
     let input = r#"{"product":"antigravity","cwd":"/p","session_id":"","agent_state":"initializing","email":"someone@example.com","quota":{"gemini-weekly":{"remaining_fraction":1,"reset_time":"2099-01-01T00:00:00Z"}}}"#;
     let (code, out, err) = run_in_home(dir.path(), home.path(), &["statusline"], Some(input));
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
-    if std::env::var_os("ANTIGRAVITY_AGENT").is_some() {
+    let usage_dir = home.path().join(".quey/usage");
+    if usage_dir.exists() {
         // Running inside an `agy` session: the binary finds its `agy` ancestor
         // and captures the payload without the email address.
-        let usage_dir = home.path().join(".quey/usage");
         let entries: Vec<_> = std::fs::read_dir(&usage_dir)
             .unwrap()
             .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != ".lock")
             .collect();
         assert_eq!(entries.len(), 1);
         let name = entries[0].file_name();
@@ -350,6 +351,14 @@ fn wait_blocks_until_answered_supports_any_multi_and_timeout() {
     let q = json(&out);
     assert_eq!(q["id"], "q0002");
     assert_eq!(q["answer"]["text"], "first");
+
+    // Even the largest accepted timeout must allow an immediate answer.
+    let (code, _, err) = run(
+        dir.path(),
+        &["wait", "q0002", "--timeout", &u64::MAX.to_string()],
+        None,
+    );
+    assert_eq!(code, 0, "{err}");
 
     // Answer q0001 and wait for both: returns a JSON array in requested order.
     Store::open(dir.path())

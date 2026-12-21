@@ -125,7 +125,7 @@ pub(crate) fn sessions(
             agent: Agent::Codex,
             pid: process.pid,
             name: String::new(),
-            state: State::Idle,
+            state: State::Other(String::new()),
             usage: Vec::new(),
         };
         if let (Some(codex_home), Some(cwd)) = (codex_home, cwd) {
@@ -147,7 +147,6 @@ pub(crate) fn sessions(
                 .or_insert_with(|| list_rollouts(&codex_home.join("sessions")));
             let key = (process.pid, process.start_time);
             if !peers.is_empty() {
-                session.state = State::Other(String::new());
                 cache.peered.insert(key, u64::MAX);
             } else if let Some(at) = cache.peered.get_mut(&key)
                 && *at == u64::MAX
@@ -166,10 +165,11 @@ pub(crate) fn sessions(
                 .filter(|rollout| {
                     rollout.modified + MTIME_SLACK_SECS >= start
                         // Shown for another process since this one started:
-                        // theirs, even after they exit. A live peer's claim is
-                        // settled by the start times below instead.
+                        // theirs until a new write after going solo proves a
+                        // resume. A live peer's claim is settled below.
                         && owner(cache, rollout).is_none_or(|(pid, seen)| {
                             pid == process.pid || seen < start || peers.iter().any(|p| p.pid == pid)
+                                || alone_since.is_some_and(|at| rollout.modified > at.saturating_add(MTIME_SLACK_SECS))
                         })
                         && cache.meta(&rollout.path).is_some_and(|meta| {
                             let own = owner(cache, rollout).is_some_and(|(pid, _)| pid == process.pid);
@@ -192,37 +192,45 @@ pub(crate) fn sessions(
             // keeps the thread it had, or takes the only one it can have made.
             // A /new in its first 15 s looks like a peer's /new there, so it
             // keeps the thread it had then too.
-            let found = if peers.is_empty() {
-                candidates.first().copied()
-            } else {
-                let kept = candidates.iter().find(|rollout| {
-                    owner(cache, rollout).is_some_and(|(pid, _)| pid == process.pid)
+            let kept = candidates
+                .iter()
+                .copied()
+                .find(|rollout| owner(cache, rollout).is_some_and(|(pid, _)| pid == process.pid));
+            let found = if !peers.is_empty() {
+                kept.or_else(|| (candidates.len() == 1).then(|| candidates[0]))
+            } else if alone_since.is_none() && kept.is_none() && candidates.len() > 1 {
+                // On first scan a peer may have exited after writing last.
+                // Wait for a new write if no unique start time identifies us.
+                cache.peered.insert(key, now.max(candidates[0].modified));
+                let mut matches = candidates.iter().copied().filter(|rollout| {
+                    cache
+                        .meta(&rollout.path)
+                        .is_some_and(|meta| opened(start, &meta))
                 });
-                kept.or((candidates.len() == 1).then(|| &candidates[0]))
-                    .copied()
+                matches.next().filter(|_| matches.next().is_none())
+            } else {
+                candidates.first().copied()
             };
-            if found.is_none() && alone_since.is_some() {
-                session.state = State::Other(String::new());
-            }
             if let Some(rollout) = found {
                 cache
                     .owners
                     .insert(rollout.path.clone(), (process.pid, now));
-                let tail = cache.tail(&rollout.path, rollout.len);
-                session.state = if tail.working {
-                    State::Working
-                } else {
-                    State::Idle
-                };
-                session.usage = tail
-                    .limits
-                    .iter()
-                    .filter(|limit| limit.resets_at.is_none_or(|at| at > now))
-                    .map(|limit| Window {
-                        label: window_label(limit.window_minutes),
-                        used_percent: limit.used_percent,
-                    })
-                    .collect();
+                if let Some(tail) = cache.tail(&rollout.path, rollout.len) {
+                    session.state = if tail.working {
+                        State::Working
+                    } else {
+                        State::Idle
+                    };
+                    session.usage = tail
+                        .limits
+                        .iter()
+                        .filter(|limit| limit.resets_at.is_none_or(|at| at > now))
+                        .map(|limit| Window {
+                            label: window_label(limit.window_minutes),
+                            used_percent: limit.used_percent,
+                        })
+                        .collect();
+                }
                 if let Some(meta) = cache.meta(&rollout.path) {
                     session.name = thread_name(codex_home, &meta.id)
                         .unwrap_or_else(|| meta.id.chars().take(8).collect());
@@ -236,12 +244,10 @@ pub(crate) fn sessions(
 }
 
 fn is_exec(process: &Proc) -> bool {
-    // `e` is the alias; after a flag that takes a value it is that value.
-    process.args.iter().skip(1).any(|arg| arg == "exec")
-        || process
-            .args
-            .windows(2)
-            .any(|pair| pair[1] == "e" && !VALUE_FLAGS.contains(&pair[0].as_str()))
+    matches!(
+        super::subcommand(&process.args, &VALUE_FLAGS),
+        Some("exec" | "e")
+    )
 }
 
 fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
@@ -249,11 +255,7 @@ fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
     if !is_codex(process) {
         return false;
     }
-    if process
-        .args
-        .iter()
-        .skip(1)
-        .any(|arg| SERVER_MODES.contains(&arg.as_str()))
+    if super::subcommand(&process.args, &VALUE_FLAGS).is_some_and(|arg| SERVER_MODES.contains(&arg))
     {
         return false;
     }
@@ -326,15 +328,15 @@ impl Cache {
     }
 
     /// Reads only what was appended since the last call.
-    fn tail(&mut self, path: &Path, len: u64) -> Tail {
+    fn tail(&mut self, path: &Path, len: u64) -> Option<Tail> {
         let tail = match self.tails.get(path) {
-            Some(tail) if tail.read_to == len => return tail.clone(),
+            Some(tail) if tail.read_to == len => return Some(tail.clone()),
             Some(tail) if tail.read_to < len => extend(path, tail.clone(), len),
             _ => first_read(path, len),
         }
-        .unwrap_or_default();
+        .ok()?;
         self.tails.insert(path.to_path_buf(), tail.clone());
-        tail
+        Some(tail)
     }
 }
 
@@ -729,6 +731,34 @@ mod tests {
     }
 
     #[test]
+    fn an_exited_peers_last_write_does_not_win_the_first_scan() {
+        let f = fixture();
+        f.thread("aaaaaaaa-1111", 99, 30, &[STARTED, COMPLETE]);
+        f.thread("bbbbbbbb-2222", 39, 1, &[STARTED]);
+        let mut cache = Cache::default();
+        let live = [f.process(1, 100)];
+        for _ in 0..2 {
+            let rows = sessions(&live, &f.root, None, &mut cache, f.now);
+            assert_eq!(rows[0].name, "aaaaaaaa");
+        }
+    }
+
+    #[test]
+    fn a_fresh_write_can_resume_an_exited_peers_thread() {
+        let f = fixture();
+        f.thread("aaaaaaaa-1111", 99, 30, &[COMPLETE]);
+        f.thread("bbbbbbbb-2222", 39, 20, &[COMPLETE]);
+        let mut cache = Cache::default();
+        let pair = [f.process(1, 100), f.process(2, 40)];
+        sessions(&pair, &f.root, None, &mut cache, f.now - 10);
+        sessions(&pair[..1], &f.root, None, &mut cache, f.now - 6);
+        f.thread("bbbbbbbb-2222", 39, 0, &[COMPLETE, STARTED]);
+        let rows = sessions(&pair[..1], &f.root, None, &mut cache, f.now);
+        assert_eq!(rows[0].name, "bbbbbbbb");
+        assert_eq!(rows[0].state, State::Working);
+    }
+
+    #[test]
     fn a_session_keeps_its_thread_when_a_peer_exits_or_starts_another() {
         let f = fixture();
         let mut cache = Cache::default();
@@ -871,9 +901,9 @@ mod tests {
     fn a_survivor_left_unmatched_shows_no_state() {
         let f = fixture();
         let mut cache = Cache::default();
-        f.thread("cccccccc-3333", 18, 30, &[STARTED]);
+        f.thread("cccccccc-3333", 18, 5, &[STARTED]);
         let pair = [f.process(4, 20), f.process(5, 19)];
-        sessions(&pair, &f.root, None, &mut cache, f.now - 25);
+        sessions(&pair, &f.root, None, &mut cache, f.now - 4);
         let rows = sessions(&pair[..1], &f.root, None, &mut cache, f.now);
         assert_eq!(
             (rows[0].name.as_str(), &rows[0].state),
@@ -894,6 +924,18 @@ mod tests {
         assert!(!is_exec(&args(&["codex", "--profile", "e", "resume"])));
         assert!(!is_exec(&args(&["codex", "--add-dir", "e"])));
         assert!(!is_exec(&args(&["codex", "--remote", "e"])));
+        assert!(!is_exec(&args(&["codex", "--profile", "exec"])));
+        assert!(!is_exec(&args(&["codex", "--", "exec"])));
+    }
+
+    #[test]
+    fn a_server_name_as_a_profile_or_prompt_is_not_a_server() {
+        let f = fixture();
+        for args in [["codex", "-p", "mcp"], ["codex", "exec", "mcp"]] {
+            let mut proc = f.process(1, 60);
+            proc.args = args.into_iter().map(String::from).collect();
+            assert_eq!(f.scan(&[proc]).len(), 1);
+        }
     }
 
     #[test]

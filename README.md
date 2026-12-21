@@ -84,7 +84,7 @@ PgUp or PgDn selects a session and Enter brings its terminal to the front. Only 
   listen_on unix:/tmp/kitty
   ```
 
-- For any other terminal or multiplexer, set `QUEY_FOCUS` to a shell command before starting quey. The command sees the session's environment variables and `QUEY_SESSION_PID`. These two examples follow the tools' documentation and have not been tested with quey:
+- For any other terminal or multiplexer, set `QUEY_FOCUS` to a shell command before starting quey. The command receives the session's terminal variables and `QUEY_SESSION_PID`. It uses quey's `PATH` and ignores shell startup and loader overrides from the session. These two examples follow the tools' documentation and have not been tested with quey:
 
   ```
   export QUEY_FOCUS='tmux switch-client -t "$TMUX_PANE"'

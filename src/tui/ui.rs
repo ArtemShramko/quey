@@ -100,6 +100,11 @@ fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
     let agent_width = column_width(app.sessions.iter().map(|s| s.agent.label()));
     let state_width = column_width(app.sessions.iter().map(|s| s.state.label()));
     let usage_width = column_width(usage.iter().map(String::as_str));
+    // Leave room for at least eight cells of the session name after the marker.
+    let available = usize::from(block.inner(area).width.saturating_sub(2));
+    let show_state = agent_width + state_width + 4 + 8 <= available;
+    let show_usage =
+        usage_width > 0 && agent_width + state_width + usage_width + 6 + 8 <= available;
     let items: Vec<ListItem> = app
         .sessions
         .iter()
@@ -112,15 +117,22 @@ fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
                 State::Waiting => state.red(),
                 State::Other(_) => state.dim(),
             };
-            ListItem::new(Line::from(vec![
+            let mut spans = vec![
                 format!("{:<agent_width$}", session.agent.label()).bold(),
                 Span::raw("  "),
-                state,
-                Span::raw("  "),
-                Span::raw(format!("{usage:<usage_width$}")),
-                Span::raw(if usage_width > 0 { "  " } else { "" }),
-                Span::raw(session.name.clone()),
-            ]))
+            ];
+            if show_state {
+                spans.extend([state, Span::raw("  ")]);
+            }
+            if show_usage {
+                spans.push(Span::raw(format!("{usage:<usage_width$}  ")));
+            }
+            spans.push(Span::raw(if session.name.is_empty() {
+                format!("pid {}", session.pid)
+            } else {
+                session.name.clone()
+            }));
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let mut list = List::new(items)
@@ -216,9 +228,9 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     let context_text = wrapped(&question.context).dim();
     let total_ctx_lines = context_text.line_count(inner.width.saturating_sub(2));
     let context_height = if app.show_context {
-        (total_ctx_lines.min(usize::from(u16::MAX)) as u16 + 2)
-            .min(spare.saturating_sub(question_height))
-            .max(3)
+        (total_ctx_lines + 2)
+            .min(usize::from(spare.saturating_sub(question_height)))
+            .max(3) as u16
     } else {
         0
     };
@@ -311,8 +323,8 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     app.option_cut = false;
     let mut items = Vec::with_capacity(options.len());
     for (i, option) in options.into_iter().enumerate() {
-        // Scrolling needs a row for the label and one for the notice.
-        let scroll = chosen == Some(i) && option.height() > rows && rows > 2;
+        // With two rows, keep the label and scroll one line at a time.
+        let scroll = chosen == Some(i) && option.height() > rows && rows >= 2;
         let skip = scroll.then(|| usize::from(app.option_offset()));
         let (item, skip) = fit(option, rows, skip, other);
         if chosen == Some(i) {
@@ -649,10 +661,10 @@ fn input_line_with_cursor(text: &str, cursor_col: usize, width: u16) -> Line<'_>
 fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut lines = Vec::new();
-    for raw in text.lines() {
+    for raw in text.replace('\t', "    ").lines() {
         let mut current = String::new();
         let mut current_width = 0usize;
-        for word in raw.split_whitespace().flat_map(|word| pieces(word, width)) {
+        for word in raw.split(' ').flat_map(|word| pieces(word, width)) {
             let word_width = display_width(&word);
             let needed = current_width + usize::from(!current.is_empty()) + word_width;
             if !current.is_empty() && needed > width {
@@ -862,6 +874,11 @@ mod tests {
         let rows = screen_rows(&mut app, 160, 24);
         assert!(rows[title + 2].starts_with("│> codex "));
         assert!(rows[23].contains("Enter bring to front"));
+        let narrow = screen_rows(&mut app, 80, 24).join("\n");
+        assert!(
+            narrow.contains("Session watcher") && narrow.contains("Look around"),
+            "{narrow}"
+        );
     }
 
     #[test]
@@ -871,6 +888,7 @@ mod tests {
             vec!["one two", "three", "four"]
         );
         assert_eq!(wrap_words("a\n\nb", 20), vec!["a", "", "b"]);
+        assert_eq!(wrap_words("a  b", 20), vec!["a  b"]);
         assert_eq!(wrap_words("", 20), vec![""]);
         assert_eq!(
             wrap_words("see /a/very/long/path ok", 8),
@@ -1159,6 +1177,29 @@ mod tests {
         let key = KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE);
         handle_event(&mut app, Event::Key(key));
         assert!(app.question_scroll > 0);
+    }
+
+    #[test]
+    fn two_visible_rows_allow_scrolling_to_the_last_con() {
+        use crate::model::NewQuestion;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path());
+        store
+            .create(NewQuestion {
+                context: "c".into(),
+                question: "long question\n".repeat(10),
+                options: vec![option("Choice", vec!["pro".into()])],
+            })
+            .unwrap();
+        let mut app = super::App::new(store);
+        app.toggle_focus();
+        let mut seen = String::new();
+        for _ in 0..5 {
+            seen += &screen_rows(&mut app, 80, 10).join("\n");
+            assert!(app.option_cut);
+            app.scroll_option(1);
+        }
+        assert!(seen.contains("another con"), "{seen}");
     }
 
     #[test]

@@ -105,7 +105,9 @@ impl Watcher {
     /// Removes usage files no live session can still be reporting.
     pub fn prune_usage(&self) {
         if let Some(home) = &self.home {
-            usage::prune(&usage::dir(home));
+            usage::prune(&usage::dir(home), |pid| {
+                self.system.process(Pid::from_u32(pid)).is_some()
+            });
         }
     }
 
@@ -135,8 +137,19 @@ impl Watcher {
     }
 
     /// Brings the terminal that hosts session `pid` to the front.
-    pub fn focus(&self, pid: u32) -> Result<(), String> {
-        let Some(process) = self.system.process(Pid::from_u32(pid)) else {
+    pub fn focus(&mut self, pid: u32) -> Result<(), String> {
+        let target = Pid::from_u32(pid);
+        let started = self.system.process(target).map(|p| p.start_time());
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            true,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        let Some(process) = self
+            .system
+            .process(target)
+            .filter(|p| Some(p.start_time()) == started)
+        else {
             return Err(format!("session {pid} is no longer running"));
         };
         let env: Vec<(String, String)> = process
@@ -196,7 +209,15 @@ impl Watcher {
                 let var = |key: &str| {
                     process.environ().iter().find_map(|entry| {
                         let (name, value) = entry.to_str()?.split_once('=')?;
-                        (name == key && !value.is_empty()).then(|| PathBuf::from(value))
+                        if name != key || value.is_empty() {
+                            return None;
+                        }
+                        let path = Path::new(value);
+                        if path.is_absolute() {
+                            Some(path.to_path_buf())
+                        } else {
+                            Some(process.cwd()?.join(path))
+                        }
                     })
                 };
                 Proc {
@@ -225,6 +246,23 @@ fn now() -> u64 {
 }
 
 pub(crate) use crate::store::canonical;
+
+/// First positional argument, ignoring option values and literal prompts after `--`.
+fn subcommand<'a>(args: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') {
+            return Some(arg);
+        }
+        if value_flags.contains(&arg.as_str()) {
+            args.next();
+        }
+    }
+    None
+}
 
 /// True when `path` is `root` or below it. `root` must be canonical.
 pub(crate) fn in_folder(root: &Path, path: &Path) -> bool {
@@ -285,6 +323,24 @@ mod tests {
             assert!(chain.len() < 64, "{chain:?}");
         }
         assert_eq!(chain.last(), Some(&1), "{chain:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_process_that_exited_since_the_scan_cannot_be_focused() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut watcher = Watcher::new(Path::new(".")).unwrap();
+        let pid = child.id();
+        let scanned = watcher.refresh();
+        child.wait().unwrap();
+        assert!(scanned.iter().any(|p| p.pid == pid));
+        assert_eq!(
+            watcher.focus(pid),
+            Err(format!("session {pid} is no longer running"))
+        );
     }
 
     #[test]

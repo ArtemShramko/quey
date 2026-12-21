@@ -6,6 +6,7 @@
 //! (`KITTY_WINDOW_ID`, `TMUX_PANE`, ...). The terminal-specific part is the
 //! `BUILT_IN` table, or the user's `QUEY_FOCUS`.
 
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -45,45 +46,73 @@ pub(crate) fn command(env: &[(String, String)], custom: Option<&str>) -> Option<
         .map(|(_, command)| command.to_string())
 }
 
-/// Runs `command` through `sh -c` in the session's environment (not quey's
-/// own, which may belong to another terminal) plus `QUEY_SESSION_PID`. Fails
-/// with the command's first line of stderr.
+/// Take terminal handles from the session, but resolve executables with
+/// Quey's PATH. A session's shell or loader settings must not run here.
+fn shell(command: &str, env: &[(String, String)], pid: u32) -> Command {
+    let builtin = BUILT_IN.iter().any(|(_, cmd)| *cmd == command);
+    let mut shell = Command::new("/bin/sh");
+    shell.arg("-c").arg(command).env_clear();
+    for (key, value) in env {
+        if builtin
+            && !matches!(
+                key.as_str(),
+                "KITTY_LISTEN_ON" | "KITTY_WINDOW_ID" | "KITTY_PUBLIC_KEY"
+            )
+        {
+            continue;
+        }
+        if !matches!(
+            key.as_str(),
+            "PATH" | "ENV" | "BASH_ENV" | "SHELLOPTS" | "BASHOPTS" | "IFS"
+        ) && !key.starts_with("LD_")
+            && !key.starts_with("DYLD_")
+            && !key.starts_with("BASH_FUNC_")
+        {
+            shell.env(key, value);
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        shell.env("PATH", path);
+    }
+    shell.env("QUEY_SESSION_PID", pid.to_string());
+    shell
+}
+
+/// Return the first line of stderr on failure. A pipe could fill up or
+/// stay open in a background child past the deadline.
 pub(crate) fn run(command: &str, env: &[(String, String)], pid: u32) -> Result<(), String> {
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(command)
-        .env_clear()
-        .envs(env.iter().map(|(key, value)| (key, value)))
-        .env("QUEY_SESSION_PID", pid.to_string())
+    let failed = |e| format!("cannot run the focus command: {e}");
+    let mut stderr = tempfile::tempfile().map_err(failed)?;
+    let mut child = shell(command, env, pid)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(stderr.try_clone().map_err(failed)?)
         .spawn()
-        .map_err(|e| format!("cannot run the focus command: {e}"))?;
+        .map_err(failed)?;
     let deadline = Instant::now() + TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err("the focus command timed out".to_string());
             }
-            Err(e) => return Err(format!("cannot run the focus command: {e}")),
+            Err(e) => return Err(failed(e)),
         }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("cannot run the focus command: {e}"))?;
-    if output.status.success() {
+    };
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut bytes = Vec::new();
+    stderr.rewind().map_err(failed)?;
+    stderr.take(4096).read_to_end(&mut bytes).map_err(failed)?;
+    let stderr = String::from_utf8_lossy(&bytes);
     let reason = stderr.lines().find(|line| !line.trim().is_empty());
     Err(match reason {
         Some(line) => format!("focus failed: {}", line.trim()),
-        None => format!("focus failed: {}", output.status),
+        None => format!("focus failed: {status}"),
     })
 }
 
@@ -199,6 +228,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(out).unwrap(), "15 4242");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kitty_uses_the_sessions_handles_and_queys_executable_path() {
+        let vars = env(&[
+            ("KITTY_WINDOW_ID", "23"),
+            ("KITTY_LISTEN_ON", "unix:/tmp/k"),
+            ("PATH", "/session/bin"),
+            ("BASH_ENV", "startup"),
+            ("UNRELATED", "x"),
+        ]);
+        let cmd = shell(&command(&vars, None).unwrap(), &vars, 2);
+        let vars: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(key, value)| Some((key.to_str()?, value?.to_str()?)))
+            .collect();
+        assert_eq!(vars["KITTY_WINDOW_ID"], "23");
+        assert_eq!(vars["PATH"], std::env::var("PATH").unwrap());
+        assert!(!vars.contains_key("BASH_ENV"));
+        assert!(!vars.contains_key("UNRELATED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_does_not_wait_for_background_stderr() {
+        let started = Instant::now();
+        run("sleep 3 &", &[], 1).unwrap();
+        assert!(started.elapsed() < TIMEOUT);
+        run("head -c 1048576 /dev/zero >&2", &[], 1).unwrap();
     }
 
     #[cfg(unix)]

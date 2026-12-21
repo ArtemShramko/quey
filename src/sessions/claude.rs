@@ -84,6 +84,19 @@ fn load(
     if started_at.is_some_and(|ms| process.start_time > ms / 1000 + START_SLACK_SECS) {
         return None;
     }
+    if started_at.is_none() {
+        let modified = path
+            .metadata()
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        if process.start_time > modified + START_SLACK_SECS {
+            return None;
+        }
+    }
     let text = |key: &str| value.get(key).and_then(Value::as_str);
     let state = match text("status") {
         Some("busy") => State::Working,
@@ -220,6 +233,19 @@ mod tests {
         };
         let pids: Vec<_> = f.scan(&[reused, live(3)]).iter().map(|s| s.pid).collect();
         assert_eq!(pids, vec![3]);
+    }
+
+    #[test]
+    fn a_legacy_record_cannot_follow_a_reused_pid() {
+        let f = fixture();
+        let path = f.config.join(SESSIONS_DIR).join("1.json");
+        fs::write(&path, serde_json::json!({"pid":1,"cwd":f.root}).to_string()).unwrap();
+        assert_eq!(f.scan(&[live(1)]).len(), 1);
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(f.scan(&[live(1)]).is_empty());
     }
 
     #[test]

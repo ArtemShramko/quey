@@ -189,13 +189,16 @@ impl App {
             && let Some(pos) = self.sessions.iter().position(|s| s.pid == pid)
         {
             self.session_selected = pos;
+        } else if self.focus == Focus::Sessions {
+            // Enter intended for the departed session must not submit an
+            // answer or jump to the next process in the list.
+            self.focus = Focus::Questions;
+            self.pending_jump = None;
+            self.status_line = Some("Selected session ended".into());
         }
         self.session_selected = self
             .session_selected
             .min(self.sessions.len().saturating_sub(1));
-        if self.sessions.is_empty() && self.focus == Focus::Sessions {
-            self.leave_sessions();
-        }
     }
 
     /// PgUp/PgDn: enters session select mode, or moves within it.
@@ -753,6 +756,24 @@ mod tests {
             assert_eq!(app.option_selected, 1, "{back:?} only leaves");
             press(&mut app, KeyCode::PageUp);
             assert_eq!(app.focus, Focus::Sessions);
+        }
+    }
+
+    #[test]
+    fn a_session_exiting_cannot_redirect_enter_to_an_answer_or_another_session() {
+        use crate::sessions::State;
+        use crate::tui::KeyCode;
+
+        for remaining in [vec![], vec![session(20, State::Idle)]] {
+            let (dir, store) = store_with(1);
+            let mut app = App::new(store);
+            app.set_sessions(vec![session(10, State::Working)]);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::PageDown);
+            app.set_sessions(remaining);
+            press(&mut app, KeyCode::Enter);
+            assert!(!Store::open(dir.path()).get("q0001").unwrap().is_answered());
+            assert_eq!(app.pending_jump, None);
         }
     }
 

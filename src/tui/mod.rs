@@ -70,8 +70,8 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
     };
     if let Some(watcher) = &mut watcher {
-        watcher.prune_usage();
         app.set_sessions(watcher.scan());
+        watcher.prune_usage();
     }
     let mut last_scan = Instant::now();
     let mut last_sessions = Instant::now();
@@ -82,7 +82,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             handle_event(app, event::read()?);
         }
         if let Some(pid) = app.pending_jump.take()
-            && let Some(watcher) = &watcher
+            && let Some(watcher) = &mut watcher
         {
             app.status_line = watcher.focus(pid).err();
         }

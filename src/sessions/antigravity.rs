@@ -125,28 +125,12 @@ fn is_agy(name: &str) -> bool {
     name == "agy" || name == "agy.exe"
 }
 
-fn subcommand(args: &[String]) -> Option<&str> {
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            return None;
-        }
-        if arg.starts_with('-') {
-            if !arg.contains('=') && VALUE_FLAGS.contains(&arg.as_str()) {
-                let _ = iter.next();
-            }
-            continue;
-        }
-        return Some(arg.as_str());
-    }
-    None
-}
-
 fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
     if !is_agy(&process.name) {
         return false;
     }
-    if subcommand(&process.args).is_some_and(|arg| NOT_SESSIONS.contains(&arg)) {
+    if super::subcommand(&process.args, &VALUE_FLAGS).is_some_and(|arg| NOT_SESSIONS.contains(&arg))
+    {
         return false;
     }
     let child_of_agy = process
@@ -166,6 +150,14 @@ fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
 /// an earlier process that had the same pid.
 fn read(dir: &Path, process: &Proc) -> Option<Value> {
     let path = dir.join(format!("{}.json", file_name(process.pid)));
+    let report: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    if report.get("pid")?.as_u64()? != u64::from(process.pid) {
+        return None;
+    }
+    if let Some(started) = report.get("started_at") {
+        return (started.as_u64()? == process.start_time).then_some(report);
+    }
+    // Older captures have no start time.
     let modified = fs::metadata(&path)
         .and_then(|m| m.modified())
         .ok()?
@@ -175,7 +167,7 @@ fn read(dir: &Path, process: &Proc) -> Option<Value> {
     if modified + MTIME_SLACK_SECS < process.start_time {
         return None;
     }
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+    Some(report)
 }
 
 /// One window per quota bucket that is in use and has not reset, in bucket
@@ -255,6 +247,7 @@ pub(crate) fn capture(
     start_time: Option<u64>,
 ) -> io::Result<bool> {
     let name = file_name(pid);
+    let _lock = usage::lock(dir)?;
     let existing = fs::read(dir.join(format!("{name}.json")))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -553,6 +546,17 @@ mod tests {
         };
         assert_eq!(shown(&rows[0]), ["5h 53%", "7d 43%"]);
         assert_eq!(shown(&rows[1]), ["1d 20%"]);
+    }
+
+    #[test]
+    fn a_fresh_capture_from_a_previous_owner_of_the_pid_is_ignored() {
+        let f = fixture();
+        f.report(1, payload("working", json!({})));
+        let mut reused = f.process(1);
+        reused.start_time = f.now - 1;
+        let row = &f.scan(&[reused])[0];
+        assert_eq!(row.state, State::Other(String::new()));
+        assert!(row.usage.is_empty());
     }
 
     #[test]
