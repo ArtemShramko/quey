@@ -22,6 +22,23 @@ const SERVER_MODES: [&str; 5] = [
     "mcp-server",
     "mcp",
 ];
+/// Options that take a value, so the value is not read as a subcommand.
+const VALUE_FLAGS: [&str; 14] = [
+    "-c",
+    "--config",
+    "-p",
+    "--profile",
+    "-m",
+    "--model",
+    "-C",
+    "--cd",
+    "-s",
+    "--sandbox",
+    "-a",
+    "--ask-for-approval",
+    "-i",
+    "--image",
+];
 const FIRST_CHUNK: u64 = 64 * 1024;
 /// How far back a first read looks for usage once the turn state is known.
 const USAGE_SEARCH: u64 = 1024 * 1024;
@@ -38,7 +55,8 @@ pub(crate) struct Cache {
     tails: HashMap<PathBuf, Tail>,
     /// The process each thread was last shown for, and the scan time.
     owners: HashMap<PathBuf, (u32, u64)>,
-    /// The last scan at which each process shared its folder with another.
+    /// For each process that has shared its folder: `u64::MAX` while it
+    /// does, then the time of its first scan alone.
     peered: HashMap<u32, u64>,
 }
 
@@ -119,10 +137,15 @@ pub(crate) fn sessions(
                 |at: u64, meta: &Meta| (at..at + THREAD_START_SECS).contains(&meta.created);
             if !peers.is_empty() {
                 session.state = State::Other(String::new());
-                cache.peered.insert(process.pid, now);
+                cache.peered.insert(process.pid, u64::MAX);
+            } else if let Some(at) = cache.peered.get_mut(&process.pid)
+                && *at == u64::MAX
+            {
+                *at = now;
             }
-            // Once alone, a session takes no thread made while it had company
-            // unless it was shown for it: that one may be a peer's.
+            // Once alone, a session takes a thread made while it had company
+            // only if it was shown for it or it wrote it since: an exited
+            // peer cannot.
             let alone_since = cache.peered.get(&process.pid).copied();
             let listing = listings
                 .entry(codex_home.clone())
@@ -145,7 +168,10 @@ pub(crate) fn sessions(
                                 && meta.exec == exec
                                 && meta.cwd == *cwd
                                 && if peers.is_empty() {
-                                    own || alone_since.is_none_or(|at| meta.created >= at)
+                                    own || alone_since.is_none_or(|at| {
+                                        meta.created >= at
+                                            || rollout.modified > at + MTIME_SLACK_SECS
+                                    })
                                 } else {
                                     opened(start, &meta)
                                         && !peers.iter().any(|p| opened(p.start_time, &meta))
@@ -166,6 +192,9 @@ pub(crate) fn sessions(
                 kept.or((candidates.len() == 1).then(|| &candidates[0]))
                     .copied()
             };
+            if found.is_none() && alone_since.is_some() {
+                session.state = State::Other(String::new());
+            }
             if let Some(rollout) = found {
                 cache
                     .owners
@@ -198,9 +227,12 @@ pub(crate) fn sessions(
 }
 
 fn is_exec(process: &Proc) -> bool {
-    // `e` is the alias, and only means exec as the first argument.
+    // `e` is the alias; after a flag that takes a value it is that value.
     process.args.iter().skip(1).any(|arg| arg == "exec")
-        || process.args.get(1).is_some_and(|arg| arg == "e")
+        || process
+            .args
+            .windows(2)
+            .any(|pair| pair[1] == "e" && !VALUE_FLAGS.contains(&pair[0].as_str()))
 }
 
 fn is_session(process: &Proc, procs: &[Proc], root: &Path) -> bool {
@@ -743,6 +775,58 @@ mod tests {
         // A /new by session 1 once it is alone is followed.
         f.thread("dddddddd-4444", 0, 0, &[STARTED]);
         assert_eq!(names(&both[..1]), vec![named(1, "dddddddd")]);
+    }
+
+    #[test]
+    fn a_survivor_follows_a_thread_it_made_or_resumed_while_it_had_company() {
+        let f = fixture();
+        let mut cache = Cache::default();
+        f.thread("aaaaaaaa-1111", 99, 30, &[STARTED, COMPLETE]);
+        f.thread("bbbbbbbb-2222", 39, 20, &[STARTED, COMPLETE]);
+        let both = [f.process(1, 100), f.process(2, 40)];
+        sessions(&both, &f.root, None, &mut cache, f.now - 20);
+        // While both run, session 1 runs /new, then session 2 exits.
+        f.thread("cccccccc-3333", 10, 6, &[STARTED]);
+        sessions(&both, &f.root, None, &mut cache, f.now - 5);
+        let alone = sessions(&both[..1], &f.root, None, &mut cache, f.now - 3);
+        assert_eq!(
+            (alone[0].name.as_str(), &alone[0].state),
+            ("aaaaaaaa", &State::Idle)
+        );
+        // Its first write after being left alone shows it is session 1's.
+        f.thread("cccccccc-3333", 10, 0, &[STARTED]);
+        let rows = sessions(&both[..1], &f.root, None, &mut cache, f.now);
+        assert_eq!(
+            (rows[0].name.as_str(), &rows[0].state),
+            ("cccccccc", &State::Working)
+        );
+    }
+
+    #[test]
+    fn a_survivor_left_unmatched_shows_no_state() {
+        let f = fixture();
+        let mut cache = Cache::default();
+        f.thread("cccccccc-3333", 18, 30, &[STARTED]);
+        let pair = [f.process(4, 20), f.process(5, 19)];
+        sessions(&pair, &f.root, None, &mut cache, f.now - 25);
+        let rows = sessions(&pair[..1], &f.root, None, &mut cache, f.now);
+        assert_eq!(
+            (rows[0].name.as_str(), &rows[0].state),
+            ("", &State::Other(String::new()))
+        );
+    }
+
+    #[test]
+    fn the_exec_alias_counts_after_options() {
+        let args = |list: &[&str]| Proc {
+            args: list.iter().map(|a| a.to_string()).collect(),
+            ..Proc::default()
+        };
+        assert!(is_exec(&args(&["codex", "e", "fix it"])));
+        assert!(is_exec(&args(&["codex", "-c", "model=o3", "e", "fix it"])));
+        assert!(is_exec(&args(&["codex", "-m", "o3", "e"])));
+        assert!(!is_exec(&args(&["codex", "-p", "e"])));
+        assert!(!is_exec(&args(&["codex", "--profile", "e", "resume"])));
     }
 
     #[test]
