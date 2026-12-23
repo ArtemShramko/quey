@@ -5,12 +5,13 @@ use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, HighlightSpacing, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::app::{App, Filter, Focus, Mode};
 use crate::model::{Answer, Question};
-use crate::sessions::{Session, State};
+
+mod sessions;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [main, footer] =
@@ -20,7 +21,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let [questions, sessions] =
         Layout::vertical([Constraint::Fill(5), Constraint::Fill(3)]).areas(left);
     draw_questions(frame, app, questions);
-    draw_sessions(frame, app, sessions);
+    sessions::draw(frame, app, sessions);
     draw_detail(frame, app, right);
     draw_footer(frame, app, footer);
     if let Mode::FreeText { buffer, cursor } = &app.mode {
@@ -78,92 +79,6 @@ fn draw_questions(frame: &mut Frame, app: &mut App, area: Rect) {
     let selected = (!app.items.is_empty()).then_some(app.selected);
     app.questions_state.select(selected);
     frame.render_stateful_widget(list, area, &mut app.questions_state);
-}
-
-fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::bordered().title(format!(" Sessions ({}) ", app.sessions.len()));
-    if app.sessions.is_empty() {
-        let text = match &app.sessions_error {
-            Some(e) => format!("Cannot look up sessions: {e}"),
-            None => "No Claude, Codex or Antigravity sessions here.".to_string(),
-        };
-        frame.render_widget(
-            Paragraph::new(text)
-                .dim()
-                .wrap(Wrap { trim: false })
-                .block(block),
-            area,
-        );
-        return;
-    }
-    let usage: Vec<String> = app.sessions.iter().map(usage_text).collect();
-    let agent_width = column_width(app.sessions.iter().map(|s| s.agent.label()));
-    let state_width = column_width(app.sessions.iter().map(|s| s.state.label()));
-    let usage_width = column_width(usage.iter().map(String::as_str));
-    // Leave room for at least eight cells of the session name after the marker.
-    let available = usize::from(block.inner(area).width.saturating_sub(2));
-    let show_state = agent_width + state_width + 4 + 8 <= available;
-    let show_usage =
-        usage_width > 0 && agent_width + state_width + usage_width + 6 + 8 <= available;
-    let items: Vec<ListItem> = app
-        .sessions
-        .iter()
-        .zip(&usage)
-        .map(|(session, usage)| {
-            let state = format!("{:<state_width$}", session.state.label());
-            let state = match session.state {
-                State::Working => state.yellow(),
-                State::Idle => state.green(),
-                State::Waiting => state.red(),
-                State::Other(_) => state.dim(),
-            };
-            let mut spans = vec![
-                format!("{:<agent_width$}", session.agent.label()).bold(),
-                Span::raw("  "),
-            ];
-            if show_state {
-                spans.extend([state, Span::raw("  ")]);
-            }
-            if show_usage {
-                spans.push(Span::raw(format!("{usage:<usage_width$}  ")));
-            }
-            spans.push(Span::raw(if session.name.is_empty() {
-                format!("pid {}", session.pid)
-            } else {
-                session.name.clone()
-            }));
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-    let mut list = List::new(items)
-        .block(block)
-        .highlight_symbol("> ")
-        .highlight_spacing(HighlightSpacing::Always);
-    if app.focus == Focus::Sessions {
-        list = list.highlight_style(Style::new().reversed());
-        app.sessions_state.select(Some(app.session_selected));
-    } else {
-        app.sessions_state.select(None);
-    }
-    frame.render_stateful_widget(list, area, &mut app.sessions_state);
-}
-
-/// `5h 42% 7d 18%`, or nothing when the session has reported no limits.
-fn usage_text(session: &Session) -> String {
-    session
-        .usage
-        .iter()
-        .map(|window| {
-            format!("{} {:.0}%", window.label, window.used_percent)
-                .trim_start()
-                .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn column_width<'a>(cells: impl Iterator<Item = &'a str>) -> usize {
-    cells.map(|cell| cell.chars().count()).max().unwrap_or(0)
 }
 
 fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -879,6 +794,75 @@ mod tests {
             narrow.contains("Session watcher") && narrow.contains("Look around"),
             "{narrow}"
         );
+    }
+
+    #[test]
+    fn long_quota_lists_wrap_without_hiding_other_sessions_usage() {
+        use crate::sessions::{Agent, Session, State, Window};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = super::App::new(crate::store::Store::open(dir.path()));
+        let window = |label: &str, used_percent| Window {
+            label: label.into(),
+            used_percent,
+        };
+        app.set_sessions(vec![
+            Session {
+                agent: Agent::Claude,
+                pid: 1,
+                name: "Single limit".into(),
+                state: State::Idle,
+                usage: vec![window("7d", 25.0)],
+            },
+            Session {
+                agent: Agent::Antigravity,
+                pid: 2,
+                name: "Multiple limits".into(),
+                state: State::Working,
+                usage: vec![
+                    window("alpha 1h", 10.0),
+                    window("alpha 1d", 59.6),
+                    window("beta 7d", 100.0),
+                ],
+            },
+            Session {
+                agent: Agent::Codex,
+                pid: 3,
+                name: String::new(),
+                state: State::Other(String::new()),
+                usage: Vec::new(),
+            },
+        ]);
+
+        // Only the shorter report fits beside the session name.
+        let screen = screen_rows(&mut app, 128, 32).join("\n");
+        assert!(screen.contains("claude  idle     7d 25%  Single limit"));
+        assert!(screen.contains("alpha 1h 10% alpha 1d 60% beta 7d 100%"));
+        assert!(screen.contains("pid 3"));
+
+        app.page_sessions(1);
+        app.page_sessions(1);
+        let narrow = screen_rows(&mut app, 80, 24).join("\n");
+        for text in [
+            "7d 25%",
+            "> agy",
+            "Multiple limits",
+            "alpha 1h 10%",
+            "alpha 1d 60%",
+            "beta 7d 100%",
+        ] {
+            assert!(narrow.contains(text), "missing {text:?} in {narrow}");
+        }
+        // A wrapped session remains a single selectable item, even in a short pane.
+        assert!(screen_rows(&mut app, 80, 9).join("\n").contains("> agy"));
+        app.page_sessions(1);
+        assert!(screen_rows(&mut app, 80, 9).join("\n").contains("> codex"));
+        // Growing the pane brings the other sessions back without moving focus.
+        let restored = screen_rows(&mut app, 128, 32).join("\n");
+        assert!(restored.contains("7d 25%") && restored.contains("beta 7d 100%"));
+        assert!(restored.contains("> codex"));
+        app.activate();
+        assert_eq!(app.pending_jump, Some(3));
     }
 
     #[test]
